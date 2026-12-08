@@ -53,6 +53,22 @@ const sessionRecord = {
   expiresAt: 30_001,
 };
 
+const manifestRecord = {
+  prototypeId: 'pt_1',
+  ownerUid: 'alice',
+  methods: [],
+  updatedAt: 1,
+};
+
+const stateRecord = {
+  key: 'bill',
+  valueJson: '84.5',
+  version: 1,
+  updatedAt: 1,
+  updatedBy: 'api',
+  ownerUid: 'alice',
+};
+
 function check(cases: FirestoreCase[]) {
   const summary = rules.simulate(cases);
   const failed = summary.cases
@@ -174,7 +190,7 @@ describe('prototype rpc rules', () => {
     ]);
   });
 
-  it('keeps prototype metadata, turns, and rpcSessions denied to all clients', () => {
+  it('keeps prototype metadata, turns, rpcSessions, and rpcManifest denied to all clients', () => {
     check([
       {
         description: "owner can't read prototype doc",
@@ -212,7 +228,270 @@ describe('prototype rpc rules', () => {
         data: sessionRecord,
         functionMocks: allowlist(['alice']),
       },
+      {
+        description: "owner can't read rpcManifest doc",
+        expectation: 'DENY',
+        method: 'get',
+        path: 'prototypes/pt_1/rpcManifest/current',
+        auth: alice,
+        resource: manifestRecord,
+        functionMocks: allowlist(['alice']),
+      },
+      {
+        description: "owner can't list rpcManifest docs",
+        expectation: 'DENY',
+        method: 'list',
+        path: 'prototypes/pt_1/rpcManifest/current',
+        auth: alice,
+        resource: manifestRecord,
+        functionMocks: allowlist(['alice']),
+      },
+      {
+        description: "owner can't write rpcManifest doc",
+        expectation: 'DENY',
+        method: 'create',
+        path: 'prototypes/pt_1/rpcManifest/current',
+        auth: alice,
+        data: manifestRecord,
+        functionMocks: allowlist(['alice']),
+      },
     ]);
+  });
+
+  it('lets only the allowlisted, verified owner read prototypes/{id}/state/{key} and denies all writes', () => {
+    const statePath = 'prototypes/pt_1/state/bill';
+    check([
+      {
+        description: 'owner gets state key',
+        expectation: 'ALLOW',
+        method: 'get',
+        path: statePath,
+        auth: alice,
+        resource: stateRecord,
+        functionMocks: allowlist(['alice']),
+      },
+      {
+        description: 'owner lists state key',
+        expectation: 'ALLOW',
+        method: 'list',
+        path: statePath,
+        auth: alice,
+        resource: stateRecord,
+        functionMocks: allowlist(['alice']),
+      },
+      {
+        description: "another user can't get state key",
+        expectation: 'DENY',
+        method: 'get',
+        path: statePath,
+        auth: eve,
+        resource: stateRecord,
+        functionMocks: allowlist(['eve']),
+      },
+      {
+        description: "another user can't list state key",
+        expectation: 'DENY',
+        method: 'list',
+        path: statePath,
+        auth: eve,
+        resource: stateRecord,
+        functionMocks: allowlist(['eve']),
+      },
+      {
+        description: "signed-out reader can't get state key",
+        expectation: 'DENY',
+        method: 'get',
+        path: statePath,
+        auth: null,
+        resource: stateRecord,
+      },
+      {
+        description: "owner off allowlist can't get state key",
+        expectation: 'DENY',
+        method: 'get',
+        path: statePath,
+        auth: { ...stranger, uid: 'alice' },
+        resource: stateRecord,
+        functionMocks: allowlist([]),
+      },
+      {
+        description: "owner with unverified email can't get state key",
+        expectation: 'DENY',
+        method: 'get',
+        path: statePath,
+        auth: aliceUnverified,
+        resource: stateRecord,
+        functionMocks: allowlist(['alice']),
+      },
+      {
+        description: "owner can't create state key directly",
+        expectation: 'DENY',
+        method: 'create',
+        path: statePath,
+        auth: alice,
+        data: stateRecord,
+        functionMocks: allowlist(['alice']),
+      },
+      {
+        description: "owner can't update state key directly",
+        expectation: 'DENY',
+        method: 'update',
+        path: statePath,
+        auth: alice,
+        resource: stateRecord,
+        data: { ...stateRecord, valueJson: '999', version: 2 },
+        functionMocks: allowlist(['alice']),
+      },
+      {
+        description: "owner can't delete state key directly",
+        expectation: 'DENY',
+        method: 'delete',
+        path: statePath,
+        auth: alice,
+        resource: stateRecord,
+        functionMocks: allowlist(['alice']),
+      },
+      {
+        description: "another user can't create state key",
+        expectation: 'DENY',
+        method: 'create',
+        path: statePath,
+        auth: eve,
+        data: { ...stateRecord, ownerUid: 'eve' },
+        functionMocks: allowlist(['eve']),
+      },
+    ]);
+  });
+
+  it('statically proves list queries for rpcCalls and state listeners (queryProof)', () => {
+    const stateListPath = 'prototypes/pt_1/state/__list__';
+    const rpcListPath = 'prototypes/pt_1/rpcCalls/__list__';
+
+    const stateOwned = rules.simulate([
+      {
+        description: 'owner lists state filtered by ownerUid == uid',
+        expectation: 'ALLOW',
+        method: 'list',
+        path: stateListPath,
+        auth: alice,
+        resource: stateRecord,
+        functionMocks: allowlist(['alice']),
+        query: { where: [{ field: 'ownerUid', op: '==', value: 'alice' }] },
+      },
+    ]).cases[0]!;
+    expect(stateOwned.decision).toBe('ALLOW');
+    expect(stateOwned.queryProof?.verdict).toBe('PROVABLE');
+
+    const stateCrossTenant = rules.simulate([
+      {
+        description: "other user filtering state by owner's uid is not provable",
+        expectation: 'DENY',
+        method: 'list',
+        path: stateListPath,
+        auth: eve,
+        resource: stateRecord,
+        functionMocks: allowlist(['eve']),
+        query: { where: [{ field: 'ownerUid', op: '==', value: 'alice' }] },
+      },
+    ]).cases[0]!;
+    expect(stateCrossTenant.decision).toBe('DENY');
+    expect(stateCrossTenant.queryProof?.verdict).toBe('UNPROVABLE');
+
+    const stateUnfiltered = rules.simulate([
+      {
+        description: 'owner listing state without ownerUid filter is not provable',
+        expectation: 'ALLOW',
+        method: 'list',
+        path: stateListPath,
+        auth: alice,
+        resource: stateRecord,
+        functionMocks: allowlist(['alice']),
+        query: { where: [] },
+      },
+    ]).cases[0]!;
+    expect(stateUnfiltered.queryProof?.verdict).toBe('UNPROVABLE');
+
+    const stateSignedOut = rules.simulate([
+      {
+        description: 'signed-out user listing state is denied',
+        expectation: 'DENY',
+        method: 'list',
+        path: stateListPath,
+        auth: null,
+        resource: stateRecord,
+        query: { where: [{ field: 'ownerUid', op: '==', value: 'alice' }] },
+      },
+    ]).cases[0]!;
+    expect(stateSignedOut.decision).toBe('DENY');
+
+    const stateOffAllowlist = rules.simulate([
+      {
+        description: 'owner off allowlist listing state is denied',
+        expectation: 'DENY',
+        method: 'list',
+        path: stateListPath,
+        auth: { ...stranger, uid: 'alice' },
+        resource: stateRecord,
+        functionMocks: allowlist([]),
+        query: { where: [{ field: 'ownerUid', op: '==', value: 'alice' }] },
+      },
+    ]).cases[0]!;
+    expect(stateOffAllowlist.decision).toBe('DENY');
+
+    const rpcOwnerQuery = rules.simulate([
+      {
+        description: 'owner lists rpcCalls filtered by ownerUid == uid',
+        expectation: 'ALLOW',
+        method: 'list',
+        path: rpcListPath,
+        auth: alice,
+        resource: callRecord,
+        functionMocks: allowlist(['alice']),
+        query: { where: [{ field: 'ownerUid', op: '==', value: 'alice' }] },
+      },
+    ]).cases[0]!;
+    expect(rpcOwnerQuery.decision).toBe('ALLOW');
+    expect(rpcOwnerQuery.queryProof?.verdict).toBe('PROVABLE');
+
+    const rpcPendingQuery = rules.simulate([
+      {
+        description: 'owner lists pending rpcCalls with ownerUid == uid and status == pending',
+        expectation: 'ALLOW',
+        method: 'list',
+        path: rpcListPath,
+        auth: alice,
+        resource: callRecord,
+        functionMocks: allowlist(['alice']),
+        query: {
+          where: [
+            { field: 'ownerUid', op: '==', value: 'alice' },
+            { field: 'status', op: '==', value: 'pending' },
+          ],
+        },
+      },
+    ]).cases[0]!;
+    expect(rpcPendingQuery.decision).toBe('ALLOW');
+    expect(rpcPendingQuery.queryProof?.verdict).toBe('PROVABLE');
+
+    const rpcPendingCrossTenant = rules.simulate([
+      {
+        description: 'another user filtering pending rpcCalls on owner uid is denied',
+        expectation: 'DENY',
+        method: 'list',
+        path: rpcListPath,
+        auth: eve,
+        resource: callRecord,
+        functionMocks: allowlist(['eve']),
+        query: {
+          where: [
+            { field: 'ownerUid', op: '==', value: 'alice' },
+            { field: 'status', op: '==', value: 'pending' },
+          ],
+        },
+      },
+    ]).cases[0]!;
+    expect(rpcPendingCrossTenant.decision).toBe('DENY');
+    expect(rpcPendingCrossTenant.queryProof?.verdict).toBe('UNPROVABLE');
   });
 
   it('keeps the authored modules and compiled rules in step', () => {
@@ -224,7 +503,12 @@ describe('prototype rpc rules', () => {
       resolve(import.meta.dir, '../../studio/firestore.rules'),
       'utf8',
     );
-    for (const match of ['match /rpcSessions/{tabId}', 'match /rpcCalls/{callId}']) {
+    for (const match of [
+      'match /rpcSessions/{tabId}',
+      'match /rpcManifest/{docId}',
+      'match /rpcCalls/{callId}',
+      'match /state/{key}',
+    ]) {
       expect(modules).toContain(match);
       expect(compiled).toContain(match);
     }

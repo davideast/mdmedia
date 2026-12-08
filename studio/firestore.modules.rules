@@ -97,10 +97,24 @@ service cloud.firestore {
         allow read, write: if false;
       }
 
-      // Short-lived RPC call records for open prototype tabs. Every write goes
+      // Saved RPC method manifest (persisted last known methods across sessions).
+      // Managed strictly server-side with the Admin SDK.
+      match /rpcManifest/{docId} {
+        allow read, write: if false;
+      }
+
+      // Durable RPC call records for open prototype tabs. Every write goes
       // through /api/v1/prototypes/{id}/rpc* with the Admin SDK; the owner's
       // tab listens live with where('ownerUid', '==', uid).
       match /rpcCalls/{callId} {
+        allow get, list: if isAllowlisted() && isOwner(resource.data.ownerUid);
+        allow write: if false;
+      }
+
+      // Persistent key/value prototype state. Every write goes through
+      // /api/v1/prototypes/{id}/state* with the Admin SDK; the owner's tab
+      // listens live with where('ownerUid', '==', uid).
+      match /state/{key} {
         allow get, list: if isAllowlisted() && isOwner(resource.data.ownerUid);
         allow write: if false;
       }
