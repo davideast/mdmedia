@@ -40,6 +40,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { usePublishChatViewContext } from '@/lib/chat-context-bridge';
+import { auth } from '@/lib/firebase';
 import {
   MediaClientError,
   STUDIO_MUTATION_EVENT,
@@ -79,6 +80,7 @@ import {
   buildNodeSqliteStarterFiles,
   buildStudioPreviewClientScript,
   buildViteReactStarterFiles,
+  attachStudioAiHostRelay,
   createManagedPreviewDriver,
   createPracticePreviewBridge,
   createPrototypeAgentController,
@@ -595,6 +597,42 @@ function PrototypeEditor({
     return () => window.removeEventListener('message', onMessage);
   }, []);
 
+  // Relay `window.studio.ai.generate` calls from the preview iframe to Studio's inference route
+  useEffect(() => {
+    const relay = attachStudioAiHostRelay({
+      endpoint: `${apiPath}/inference`,
+      getContentWindow: () => previewIframeRef.current?.contentWindow ?? null,
+      getPreviewOrigin: () => {
+        if (previewOriginRef.current) return previewOriginRef.current;
+        if (!previewUrlRef.current) return null;
+        try {
+          return new URL(previewUrlRef.current, window.location.origin).origin;
+        } catch {
+          return null;
+        }
+      },
+      fetchImpl: async (url, init) => {
+        const token = await auth().currentUser?.getIdToken();
+        if (!token) {
+          return new Response(
+            JSON.stringify({
+              error: { code: 'unauthenticated', message: 'Please sign in to Studio.' },
+            }),
+            { status: 401, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return fetch(url, {
+          ...init,
+          headers: {
+            ...(init.headers as Record<string, string> | undefined),
+            Authorization: `Bearer ${token}`,
+          },
+        });
+      },
+    });
+    return () => relay.dispose();
+  }, [apiPath]);
+
   const appendLog = useCallback((chunk: string) => {
     setLogs((previous) => {
       const combined = previous + chunk;
@@ -777,6 +815,11 @@ function PrototypeEditor({
         }
 
         previewUrlRef.current = resolvedUrl;
+        try {
+          previewOriginRef.current = new URL(resolvedUrl, window.location.origin).origin;
+        } catch {
+          previewOriginRef.current = null;
+        }
         setPreviewUrl(resolvedUrl);
         setRuntimeStage('running');
         const counts = await client.resources().catch(() => null);

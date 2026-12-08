@@ -14,4 +14,5 @@ export * from './app-builder-strategy';
 export * from './prototype-agent';
 export * from './studio-model-client';
 export * from './inference';
+export * from './studio-ai-bridge';
 export { isEffortSupportedForModel, normalizeEffortForModel } from '../chat/types';

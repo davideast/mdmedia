@@ -13,6 +13,9 @@ import { buildContainerPreviewClientScript } from '@inbrowser/driver';
  * 4. Practice-mode registry (`window.__driver = { probes, controllers, schemas }`),
  *    declarative parameter-table `requestAnimationFrame` policy runner (`window.__studioPractice`),
  *    and `postMessage` RPC responder (`mdmedia.prototype-practice-rpc` -> `mdmedia.prototype-practice-rpc-result`).
+ * 5. Studio AI bridge (`window.studio.ai.generate`) relaying stateless text inference requests
+ *    to the parent Studio window over `postMessage` (`mdmedia.prototype-studio-ai-request` ->
+ *    `mdmedia.prototype-studio-ai-response`).
  */
 export const STUDIO_PREVIEW_EXTRA_CLIENT_SCRIPT = `;(function () {
   if (typeof window === 'undefined') return;
@@ -1341,6 +1344,129 @@ export const STUDIO_PREVIEW_EXTRA_CLIENT_SCRIPT = `;(function () {
 
       replyErr(makePracticeError('UNKNOWN_PRACTICE_METHOD', 'Unsupported practice RPC method: ' + method));
     });
+  }
+  if (!window.__mdmediaStudioAiBridgeInstalled) {
+    window.__mdmediaStudioAiBridgeInstalled = true;
+    var studioNs = window.studio && typeof window.studio === 'object' ? window.studio : {};
+    var aiPending = new Map();
+    var aiSeq = 0;
+    var AI_REQUEST_CHANNEL = 'mdmedia.prototype-studio-ai-request';
+    var AI_RESPONSE_CHANNEL = 'mdmedia.prototype-studio-ai-response';
+    var AI_TIMEOUT_MS = 35000;
+
+    function makeStudioAiError(code, message, status) {
+      var err = new Error(message || 'Studio inference failed.');
+      err.name = 'StudioInferenceError';
+      err.code = code || 'inference_failed';
+      if (typeof status === 'number') err.status = status;
+      return err;
+    }
+
+    window.addEventListener('message', function (ev) {
+      if (!window.parent || window.parent === window) return;
+      if (!ev || ev.source !== window.parent) return;
+      var data = ev.data;
+      if (!data || typeof data !== 'object' || data.channel !== AI_RESPONSE_CHANNEL) return;
+      var requestId = typeof data.requestId === 'string' ? data.requestId : '';
+      if (!requestId) return;
+      var entry = aiPending.get(requestId);
+      if (!entry) return;
+      aiPending.delete(requestId);
+      clearTimeout(entry.timer);
+      if (
+        data.ok === true &&
+        data.data &&
+        typeof data.data.text === 'string' &&
+        typeof data.data.model === 'string'
+      ) {
+        entry.resolve({ text: data.data.text, model: data.data.model });
+        return;
+      }
+      var errObj = data.error && typeof data.error === 'object' ? data.error : null;
+      entry.reject(
+        makeStudioAiError(
+          errObj && typeof errObj.code === 'string' ? errObj.code : 'inference_failed',
+          errObj && typeof errObj.message === 'string' ? errObj.message : 'Studio inference failed.',
+          errObj && typeof errObj.status === 'number' ? errObj.status : undefined
+        )
+      );
+    });
+
+    studioNs.ai = {
+      generate: function (opts) {
+        if (!window.parent || window.parent === window || typeof window.parent.postMessage !== 'function') {
+          return Promise.reject(
+            makeStudioAiError('preview_only', 'Inference works only in the Studio preview.')
+          );
+        }
+        if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
+          return Promise.reject(
+            makeStudioAiError(
+              'invalid_inference_request',
+              'Pass an options object with a non-empty prompt string to window.studio.ai.generate().'
+            )
+          );
+        }
+        var payload = {};
+        var keys = Object.keys(opts);
+        for (var i = 0; i < keys.length; i++) {
+          var key = keys[i];
+          if (opts[key] !== undefined) {
+            if (typeof opts[key] === 'function' || typeof opts[key] === 'symbol') {
+              return Promise.reject(
+                makeStudioAiError(
+                  'invalid_inference_request',
+                  'Unsupported non-serializable field "' + key + '" in inference request.'
+                )
+              );
+            }
+            payload[key] = opts[key];
+          }
+        }
+        var requestId =
+          'sai_' + Date.now() + '_' + (++aiSeq) + '_' + Math.random().toString(36).slice(2, 8);
+        return new Promise(function (resolve, reject) {
+          var timer = setTimeout(function () {
+            if (!aiPending.has(requestId)) return;
+            aiPending.delete(requestId);
+            reject(
+              makeStudioAiError(
+                'inference_timeout',
+                'Inference request timed out waiting for Studio preview.',
+                504
+              )
+            );
+          }, AI_TIMEOUT_MS);
+          aiPending.set(requestId, { resolve: resolve, reject: reject, timer: timer });
+          try {
+            window.parent.postMessage(
+              {
+                channel: AI_REQUEST_CHANNEL,
+                requestId: requestId,
+                payload: payload,
+              },
+              '*'
+            );
+          } catch (postErr) {
+            aiPending.delete(requestId);
+            clearTimeout(timer);
+            if (postErr && postErr.name === 'DataCloneError') {
+              reject(
+                makeStudioAiError(
+                  'invalid_inference_request',
+                  'Inference request options must be JSON-serializable.'
+                )
+              );
+            } else {
+              reject(
+                makeStudioAiError('preview_only', 'Inference works only in the Studio preview.')
+              );
+            }
+          }
+        });
+      },
+    };
+    window.studio = studioNs;
   }
 })();`;
 
