@@ -12,9 +12,16 @@
 
 # testing
 /coverage
+/playwright-report/
+/test-results/
 
 # next.js
 /.next/
+/.next-e2e/
+/.next-driver-e2e/
+/.next-sandbox-e2e/
+/.next-eval/
+/.next-eval-*/
 /.next-pr-check/
 /.next-hosted/
 /.next-hosted-staged/
@@ -59,4 +66,5 @@ next-env.d.ts
 
 # background dev server
 .dev.pid
+.dev.runtime.pid
 .dev.log

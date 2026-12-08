@@ -83,6 +83,16 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Studio Prototypes metadata and turn history. Managed strictly through
+    // /api/v1/prototypes/* with the Admin SDK.
+    match /prototypes/{prototypeId} {
+      allow read, write: if false;
+
+      match /turns/{turnId} {
+        allow read, write: if false;
+      }
+    }
+
     match /trees/{treeId} {
       allow get, list: if isAllowlisted() && isOwner(resource.data.ownerUid);
       allow write: if false;

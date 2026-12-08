@@ -4,6 +4,11 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { NextConfig } from "next";
 
+const PROTOTYPE_ISOLATION_HEADERS = [
+  { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
+  { key: "Cross-Origin-Embedder-Policy", value: "credentialless" },
+];
+
 const nextConfig: NextConfig = {
   serverExternalPackages: ['ffmpeg-static'],
   outputFileTracingIncludes: { '/api/v1/**/*': ['./node_modules/ffmpeg-static/ffmpeg'], '/instrumentation': ['./node_modules/ffmpeg-static/ffmpeg'] },
@@ -14,6 +19,24 @@ const nextConfig: NextConfig = {
     .split(',').map((host) => host.trim()).filter(Boolean),
   // Signed media links carry their signature in the URL; the dev request log must not print them.
   logging: { incomingRequests: { ignore: [/[?&]sig=/] } },
+  async headers() {
+    return [
+      { source: "/prototypes/:path+", headers: PROTOTYPE_ISOLATION_HEADERS },
+    ];
+  },
+  async rewrites() {
+    const runtimePort = Number(process.env.PROTOTYPE_RUNTIME_PORT || 3102);
+    return [
+      {
+        source: "/__prototype_runtime_sw.js",
+        destination: `http://127.0.0.1:${runtimePort}/__prototype_runtime_sw.js`,
+      },
+      {
+        source: "/__prototype_runtime/:path*",
+        destination: `http://127.0.0.1:${runtimePort}/:path*`,
+      },
+    ];
+  },
   async redirects() {
     return [
       {
@@ -62,13 +85,15 @@ const nextConfig: NextConfig = {
 
 /** Locate `node_modules/@pyric/cli` by walking up from this project. */
 function findPyricCliDir(): string | null {
-  let dir = process.cwd();
-  for (let i = 0; i < 6; i += 1) {
-    const candidate = path.join(dir, "node_modules", "@pyric", "cli");
-    if (fs.existsSync(path.join(candidate, "package.json"))) return candidate;
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
+  for (const startDir of [__dirname, process.cwd()]) {
+    let dir = startDir;
+    for (let i = 0; i < 6; i += 1) {
+      const candidate = path.join(dir, "node_modules", "@pyric", "cli");
+      if (fs.existsSync(path.join(candidate, "package.json"))) return candidate;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
   }
   return null;
 }
@@ -93,7 +118,10 @@ function versionEngineCache(config: { cache?: boolean | { version?: string } }, 
   if (config.cache && typeof config.cache === 'object') config.cache.version = `${config.cache.version ?? ''}:mdmedia-${revision}`;
 }
 
-export default async function buildConfig(): Promise<NextConfig> {
+export default async function buildConfig(
+  phase: string,
+  defaults: { defaultConfig: NextConfig },
+): Promise<NextConfig> {
   const engineRevision = engineCacheVersion();
   // Pyric explicitly supports a compiled local sandbox with PYRIC_SANDBOX_FORCE=1.
   // A regular production build still uses the real Firebase SDK.
@@ -159,37 +187,55 @@ export default async function buildConfig(): Promise<NextConfig> {
   const bridgeUrl = new URL("/__pyric/sandbox", sandboxUrl);
   bridgeUrl.protocol = bridgeUrl.protocol === "https:" ? "wss:" : "ws:";
 
-  const config = withPyric({
+  const rawConfig = withPyric({
     ...nextConfig,
     env: {
       ...nextConfig.env,
       NEXT_PUBLIC_PYRIC_BRIDGE_PORT: process.env.NEXT_PUBLIC_PYRIC_BRIDGE_PORT ?? '',
       NEXT_PUBLIC_PYRIC_PROJECT_KEY: process.env.PYRIC_PROJECT_KEY ?? __dirname,
-      NEXT_PUBLIC_PYRIC_BRIDGE_URL: bridgeUrl.toString(),
+      NEXT_PUBLIC_PYRIC_BRIDGE_URL: process.env.NEXT_PUBLIC_PYRIC_BRIDGE_URL || bridgeUrl.toString(),
+      ...(process.env.NEXT_PUBLIC_PROTOTYPE_RUNTIME_URL
+        ? {
+            NEXT_PUBLIC_PROTOTYPE_RUNTIME_URL: process.env.NEXT_PUBLIC_PROTOTYPE_RUNTIME_URL,
+          }
+        : {}),
+      ...(process.env.NEXT_PUBLIC_PROTOTYPE_PREVIEW_ORIGIN
+        ? {
+            NEXT_PUBLIC_PROTOTYPE_PREVIEW_ORIGIN: process.env.NEXT_PUBLIC_PROTOTYPE_PREVIEW_ORIGIN,
+          }
+        : {}),
+      ...(process.env.NEXT_PUBLIC_PROTOTYPE_RUNTIME_PORT || process.env.PROTOTYPE_RUNTIME_PORT
+        ? {
+            NEXT_PUBLIC_PROTOTYPE_RUNTIME_PORT:
+              process.env.NEXT_PUBLIC_PROTOTYPE_RUNTIME_PORT || process.env.PROTOTYPE_RUNTIME_PORT,
+          }
+        : {}),
+      ...(process.env.NEXT_PUBLIC_PROTOTYPE_PREVIEW_PORT || process.env.PROTOTYPE_PREVIEW_PORT
+        ? {
+            NEXT_PUBLIC_PROTOTYPE_PREVIEW_PORT:
+              process.env.NEXT_PUBLIC_PROTOTYPE_PREVIEW_PORT || process.env.PROTOTYPE_PREVIEW_PORT,
+          }
+        : {}),
     },
   }, {
     url: sandboxUrl,
     // 'collapsed' — the floating Pyric runtime chip, mounted by the init entry
     // aliased below. See src/pyric-bootstrap/.
     runtimeChip: true,
+    // Offline `build:hosted` compiles client/server bundles without a live
+    // `@pyric/cli/register` preload; keep the full guard active in dev/start.
+    ...(phase === "phase-production-build" ? { guard: false } : {}),
   });
+  const config = typeof rawConfig === "function" ? await rawConfig(phase, defaults) : rawConfig;
 
   /**
-   * Gap workaround: pull Pyric's page-init entry into the Next module graph.
-   *
-   * `@pyric/cli/dist/serve/entries/init.js` is what calls
-   * `installServeAuthResolver()` (making `signInWithPopup(new
-   * GoogleAuthProvider())` resolve to the sandbox account picker) and
-   * `installPyricRuntimeChip()`. Pyric normally serves it as a separate esbuild
-   * bundle at `/__pyric/sdk/init.js`, but loading it via a <script> tag gives
-   * it its own module instances, so the resolver slot inside the
-   * *Next-bundled* copy of `auth-helper-runtime.js` would stay null.
-   *
-   * Aliasing it means Turbopack resolves it through the same relative imports
-   * as the aliased `firebase/auth`, so both share one module instance and the
-   * resolver is actually visible to `signInWithPopup`.
+   * `@pyric/cli` 0.1.0-alpha.34+ aliases `firebase/auth` to the package
+   * specifier `@pyric/cli/next/internal/auth` (which imports `./init.js` for
+   * the sign-in helper and runtime chip). Aliasing `pyric-sdk-init` to that
+   * exact package specifier ensures Turbopack and Webpack share one module
+   * instance instead of instantiating duplicate WebSocket bridges and dialogs.
    */
-  const initEntry = path.join(cliDir, "dist", "serve", "entries", "init.js");
+  const initEntry = "@pyric/cli/next/internal/auth";
 
   config.turbopack = config.turbopack ?? {};
   config.turbopack.resolveAlias = {
@@ -243,6 +289,17 @@ export default async function buildConfig(): Promise<NextConfig> {
   // Silences the "inferred workspace root" warning: there is a bun.lock in the
   // repo root and a package-lock.json here, so Turbopack guesses wrong.
   config.turbopack.root = __dirname;
+
+  // Ensure `withPyric` never drops `/prototypes` COOP/COEP headers.
+  const previousHeaders = config.headers;
+  config.headers = async () => {
+    const base = await nextConfig.headers!();
+    const extra = previousHeaders && previousHeaders !== nextConfig.headers
+      ? await previousHeaders()
+      : [];
+    const seen = new Set(base.map((entry) => entry.source));
+    return [...base, ...extra.filter((entry: { source: string }) => !seen.has(entry.source))];
+  };
 
   return config;
 }

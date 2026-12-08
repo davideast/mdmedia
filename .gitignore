@@ -22,8 +22,9 @@ examples/
 .loop/
 *.tsbuildinfo
 .dev.pid
+.dev.runtime.pid
 .dev.log
-studio/vendor/
+studio/vendor/*
 functions/lib/
 studio/.firebase/
 prompts/

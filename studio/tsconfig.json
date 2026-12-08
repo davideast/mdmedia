@@ -38,7 +38,13 @@
     ".next-hosted/types/**/*.ts",
     ".next-hosted/dev/types/**/*.ts",
     ".next-hosted-staged/types/**/*.ts",
-    ".next-hosted-staged/dev/types/**/*.ts"
+    ".next-hosted-staged/dev/types/**/*.ts",
+    ".next-e2e/types/**/*.ts",
+    ".next-e2e/dev/types/**/*.ts",
+    ".next-driver-e2e/types/**/*.ts",
+    ".next-driver-e2e/dev/types/**/*.ts",
+    ".next-eval/types/**/*.ts",
+    ".next-eval/dev/types/**/*.ts"
   ],
   "exclude": [
     "node_modules"

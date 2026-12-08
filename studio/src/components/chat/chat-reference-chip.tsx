@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState, type JSX } from "react";
 import {
   AudioLines,
+  Blocks,
   Box,
   Clapperboard,
   FileText,
@@ -75,6 +76,8 @@ export function ReferenceKindIcon({
       );
     case "playlist":
       return <ListMusic size={size} className={iconClass} />;
+    case "prototype":
+      return <Blocks size={size} className={iconClass} />;
   }
 }
 

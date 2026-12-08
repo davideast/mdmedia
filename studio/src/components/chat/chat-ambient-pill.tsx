@@ -3,6 +3,7 @@
 import { useEffect, useState, type JSX } from "react";
 import {
   AudioLines,
+  Blocks,
   Clapperboard,
   FileText,
   Film,
@@ -44,6 +45,8 @@ function SurfaceIcon({ surface }: { surface: ActiveViewContext["surface"] }): JS
       return <Clapperboard size={13} className={iconClass} />;
     case "storyboard":
       return <LayoutGrid size={13} className={iconClass} />;
+    case "prototype":
+      return <Blocks size={13} className={iconClass} />;
     case "playlist":
       return <ListMusic size={13} className={iconClass} />;
     case "library":

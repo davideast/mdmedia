@@ -23,6 +23,14 @@ import { getServerTreeStore } from '../../trees-server';
 import { loadUserSettings } from '../../user-settings-server';
 import { parseVideoRequest, readVideoDefaults } from '../../video-request';
 import { loadVideoItem, videoDefaults } from '../../video-server';
+import { prototypePath, type PrototypeTemplateId } from '../../prototype';
+import { derivePrototypeTitle, getPrototype, PrototypeError } from '../../prototype-server';
+import {
+  NODE_SQLITE_TEMPLATE_ID,
+  VITE_REACT_TEMPLATE_ID,
+  inferPrototypeTemplateFromPrompt,
+} from '../../prototypes/starter-template';
+import { parseChatEntityUri } from '../references';
 import {
   formatClockSeconds,
   type ActionCardRevisionTarget,
@@ -32,7 +40,7 @@ import {
   type StagedMediaDeliveryMode,
 } from '../types';
 import { parseMdmediaUri } from './context-tools';
-import type { ChatToolContext, ChatToolDefinition, ChatToolOutcome } from './types';
+import type { ChatToolDefinition, ChatToolOutcome } from './types';
 
 function errorOutcome(code: string, message: string): ChatToolOutcome<Record<string, unknown>> {
   return {
@@ -83,6 +91,14 @@ export function resolveStudioTargetHref(rawTarget: string): {
       href,
       mediaType: parsedUri.mediaType,
       itemId: parsedUri.itemId,
+    };
+  }
+
+  const parsedEntity = parseChatEntityUri(trimmed);
+  if (parsedEntity && parsedEntity.href.startsWith('/')) {
+    return {
+      href: parsedEntity.href,
+      itemId: parsedEntity.id,
     };
   }
 
@@ -2058,6 +2074,271 @@ export const upsertTreeDocumentTool: ChatToolDefinition<UpsertTreeDocumentInput,
   },
 };
 
+export interface CreatePrototypeInput {
+  prompt: string;
+  title?: string;
+  template?: PrototypeTemplateId;
+}
+
+export const createPrototypeTool: ChatToolDefinition<CreatePrototypeInput, Record<string, unknown>> = {
+  name: 'create_prototype',
+  runningLabel: 'Staging prototype…',
+  kind: 'action',
+  policy: 'staged-confirm',
+  requiredScopes: ['prototypes:write'],
+  slashCommand: 'prototype',
+  description:
+    'Validates and stages building a live interactive Studio prototype app (`vite-react` or `node-sqlite`) in an isolated in-browser Node sandbox, forwarding any attached `#` Studio references into the prototype workspace.',
+  parameters: {
+    type: 'object',
+    properties: {
+      prompt: {
+        type: 'string',
+        description:
+          'Detailed interactive app specification (layout, interactions, visual direction, and how any referenced Studio docs, storyboards, analyses, or narrations should shape the app).',
+      },
+      title: {
+        type: 'string',
+        description: 'Optional concise title for the prototype (up to 200 characters).',
+      },
+      template: {
+        type: 'string',
+        enum: ['vite-react', 'node-sqlite'],
+        description:
+          'Optional runtime template ("vite-react" for interactive UI apps, or "node-sqlite" when a server/SQLite database is needed).',
+      },
+    },
+    required: ['prompt'],
+    additionalProperties: false,
+  },
+  async execute(input, ctx) {
+    if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 16_000) {
+      return errorOutcome(
+        'invalid_prototype',
+        'Provide a `prompt` between 1 and 16,000 characters.',
+      );
+    }
+    const trimmedPrompt = input.prompt.trim();
+
+    let trimmedTitle: string | undefined;
+    if (input.title !== undefined) {
+      if (typeof input.title !== 'string' || !input.title.trim() || input.title.length > 200) {
+        return errorOutcome('invalid_prototype', 'Provide a `title` of up to 200 characters.');
+      }
+      trimmedTitle = input.title.trim();
+    }
+
+    if (
+      input.template !== undefined &&
+      input.template !== VITE_REACT_TEMPLATE_ID &&
+      input.template !== NODE_SQLITE_TEMPLATE_ID
+    ) {
+      return errorOutcome('invalid_prototype', 'Unsupported prototype template.');
+    }
+
+    const template: PrototypeTemplateId =
+      input.template === VITE_REACT_TEMPLATE_ID
+        ? VITE_REACT_TEMPLATE_ID
+        : input.template === NODE_SQLITE_TEMPLATE_ID
+          ? NODE_SQLITE_TEMPLATE_ID
+          : inferPrototypeTemplateFromPrompt(trimmedPrompt);
+
+    const cardTitle = trimmedTitle ?? derivePrototypeTitle(trimmedPrompt, 'Untitled prototype');
+    const templateLabel = template === NODE_SQLITE_TEMPLATE_ID ? 'Node + SQLite' : 'Vite + React';
+    const attachedRefs =
+      ctx.references && ctx.references.length > 0 ? [...ctx.references] : undefined;
+    const meta = [
+      templateLabel,
+      'Live prototype',
+      attachedRefs ? `${attachedRefs.length} ref${attachedRefs.length === 1 ? '' : 's'}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const card: ChatResultPart = {
+      kind: 'action-card',
+      callId: ctx.callId,
+      toolName: 'create_prototype',
+      state: 'staged',
+      title: cardTitle,
+      meta,
+      previewMarkdown: trimmedPrompt.slice(0, 360),
+      targetRoute: '/prototypes',
+      cardActions: [{ kind: 'confirm', label: 'Build prototype', primary: true }],
+    };
+
+    return {
+      modelSummary: {
+        staged: true,
+        callId: ctx.callId,
+        toolName: 'create_prototype',
+        title: cardTitle,
+        template,
+        referenceCount: attachedRefs?.length ?? 0,
+        prototypeHrefHint: prototypePath('<id>'),
+        note: 'Staged for user confirmation. Clicking "Build prototype" creates the prototype and opens the live sandbox.',
+      },
+      uiParts: [card],
+      stagedPayload: {
+        validatedInput: {
+          title: cardTitle,
+          prompt: trimmedPrompt,
+          template,
+          ...(attachedRefs ? { references: attachedRefs } : {}),
+          ...(ctx.model ? { model: ctx.model } : {}),
+          ...(ctx.effort ? { effort: ctx.effort } : {}),
+        },
+        targetRoute: '/prototypes',
+      },
+    };
+  },
+};
+
+function cleanPrototypeTargetId(raw: string | undefined | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const stripped = raw
+    .trim()
+    .replace(/^mdmedia:\/\/prototype\//i, '')
+    .replace(/^\/prototypes\//i, '')
+    .split(/[?#]/)[0]!
+    .trim();
+  if (!stripped) return '';
+  try {
+    return decodeURIComponent(stripped).trim();
+  } catch {
+    return stripped;
+  }
+}
+
+export interface DrivePrototypeInput {
+  prompt: string;
+  prototypeId?: string;
+}
+
+export const drivePrototypeTool: ChatToolDefinition<DrivePrototypeInput, Record<string, unknown>> = {
+  name: 'drive_prototype',
+  runningLabel: 'Staging live prototype agent run…',
+  kind: 'action',
+  policy: 'staged-confirm',
+  requiredScopes: ['prototypes:write'],
+  slashCommand: 'drive',
+  description:
+    'Validates and stages an interactive `@inbrowser/agent` UI driving turn (`ui_observe`, `ui_act`, `ui_capture`, and live code self-healing) on an existing Studio prototype (`prototypeId`, `#prototype` reference, or active prototype on screen).',
+  parameters: {
+    type: 'object',
+    properties: {
+      prompt: {
+        type: 'string',
+        description:
+          'Instructions for what the agent should click, fill, test, inspect, capture, or verify in the live prototype UI.',
+      },
+      prototypeId: {
+        type: 'string',
+        description:
+          'Optional target prototype ID, `/prototypes/<id>` route, or `mdmedia://prototype/<id>` URI. Defaults to an attached `#prototype` reference or the active prototype on screen.',
+      },
+    },
+    required: ['prompt'],
+    additionalProperties: false,
+  },
+  async execute(input, ctx) {
+    if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 16_000) {
+      return errorOutcome(
+        'invalid_prototype',
+        'Provide a `prompt` between 1 and 16,000 characters.',
+      );
+    }
+    const trimmedPrompt = input.prompt.trim();
+
+    const explicitId = cleanPrototypeTargetId(input.prototypeId);
+    const refProto = ctx.references?.find((ref) => ref.kind === 'prototype');
+    const activeProto =
+      ctx.viewContext?.surface === 'prototype' ? ctx.viewContext : null;
+
+    const resolvedId =
+      explicitId ||
+      cleanPrototypeTargetId(refProto?.id) ||
+      cleanPrototypeTargetId(activeProto?.prototypeId);
+
+    if (!resolvedId) {
+      return errorOutcome(
+        'missing_prototype',
+        'Specify `prototypeId`, attach a `#prototype` reference, or open a prototype on screen first.',
+      );
+    }
+    if (!validMediaId(resolvedId)) {
+      return errorOutcome('invalid_prototype', '`prototypeId` must be a valid Studio prototype ID.');
+    }
+
+    let resolvedTitle =
+      (explicitId && refProto?.id === explicitId ? refProto.title : undefined) ??
+      (!explicitId && refProto ? refProto.title : undefined) ??
+      (activeProto?.prototypeId === resolvedId ? activeProto.title : undefined) ??
+      `Prototype ${resolvedId}`;
+
+    if (hasConfiguredFirestoreEnv()) {
+      try {
+        const existing = await getPrototype(ctx.caller.uid, resolvedId);
+        resolvedTitle = existing.title || resolvedTitle;
+      } catch (err) {
+        if (err instanceof PrototypeError) {
+          return errorOutcome(err.code, err.message);
+        }
+        throw err;
+      }
+    }
+
+    const attachedRefs =
+      ctx.references && ctx.references.length > 0 ? [...ctx.references] : undefined;
+    const targetRoute = prototypePath(resolvedId);
+    const meta = [
+      'Agent UI run',
+      'Live prototype',
+      attachedRefs ? `${attachedRefs.length} ref${attachedRefs.length === 1 ? '' : 's'}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const card: ChatResultPart = {
+      kind: 'action-card',
+      callId: ctx.callId,
+      toolName: 'drive_prototype',
+      state: 'staged',
+      title: resolvedTitle,
+      meta,
+      previewMarkdown: trimmedPrompt.slice(0, 360),
+      itemId: resolvedId,
+      targetRoute,
+      cardActions: [{ kind: 'confirm', label: 'Drive prototype', primary: true }],
+    };
+
+    return {
+      modelSummary: {
+        staged: true,
+        callId: ctx.callId,
+        toolName: 'drive_prototype',
+        prototypeId: resolvedId,
+        title: resolvedTitle,
+        targetRoute,
+        referenceCount: attachedRefs?.length ?? 0,
+        note: 'Staged for user confirmation. Clicking "Drive prototype" queues the live `@inbrowser/agent` UI turn and opens the prototype.',
+      },
+      uiParts: [card],
+      stagedPayload: {
+        validatedInput: {
+          prototypeId: resolvedId,
+          title: resolvedTitle,
+          prompt: trimmedPrompt,
+          ...(attachedRefs ? { references: attachedRefs } : {}),
+          ...(ctx.model ? { model: ctx.model } : {}),
+          ...(ctx.effort ? { effort: ctx.effort } : {}),
+        },
+        targetRoute,
+      },
+    };
+  },
+};
+
 export const ACTION_TOOLS: readonly ChatToolDefinition<any, any>[] = [
   openInStudioTool,
   seekMediaTool,
@@ -2069,4 +2350,6 @@ export const ACTION_TOOLS: readonly ChatToolDefinition<any, any>[] = [
   generateMusicTool,
   insertMediaIntoDocumentTool,
   upsertTreeDocumentTool,
+  createPrototypeTool,
+  drivePrototypeTool,
 ];

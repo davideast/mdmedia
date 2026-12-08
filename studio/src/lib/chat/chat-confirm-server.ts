@@ -17,6 +17,17 @@ import { parseMusicRequest, readMusicDefaults } from '../music-request';
 import { loadMusicItem, musicDefaults, submitMusic } from '../music-server';
 import { resolveNarrationBody } from '../narration-api';
 import { startNarration } from '../narration-start';
+import { prototypePath } from '../prototype';
+import {
+  createPrototype,
+  getPrototype,
+  PrototypeError,
+  savePrototypeTurn,
+} from '../prototype-server';
+import {
+  getServerPrototypeTurnStore,
+  type PrototypeTurnStorePort,
+} from '../prototypes/prototype-studio-turn-server';
 import { readSettings } from '../settings';
 import { TreeOpError, type TreeStorePort } from '../tree-types';
 import { getServerTreeStore } from '../trees-server';
@@ -84,6 +95,7 @@ export interface ConfirmStagedChatActionParams {
   signal: AbortSignal;
   store?: ChatStorePort;
   treeStore?: TreeStorePort;
+  prototypeTurnStore?: PrototypeTurnStorePort;
   executors?: Partial<Record<string, StagedToolExecutor>>;
 }
 
@@ -601,6 +613,89 @@ const DEFAULT_EXECUTORS: Record<string, StagedToolExecutor> = {
       cardActions: [{ kind: 'open-route', label: 'Open doc', href }],
     };
   },
+
+  async create_prototype({ caller, validatedInput }) {
+    const prompt = typeof validatedInput.prompt === 'string' ? validatedInput.prompt.trim() : '';
+    if (!prompt) {
+      throw new ChatConfirmError(400, 'invalid_staged_input', 'Missing prototype prompt.');
+    }
+    const body: Record<string, unknown> = { prompt };
+    if (typeof validatedInput.title === 'string' && validatedInput.title.trim()) {
+      body.title = validatedInput.title.trim();
+    }
+    if (
+      validatedInput.template === 'vite-react' ||
+      validatedInput.template === 'node-sqlite'
+    ) {
+      body.template = validatedInput.template;
+    }
+    if (Array.isArray(validatedInput.references) && validatedInput.references.length > 0) {
+      body.references = validatedInput.references;
+    }
+    if (typeof validatedInput.model === 'string') {
+      body.model = validatedInput.model;
+    }
+    if (typeof validatedInput.effort === 'string') {
+      body.effort = validatedInput.effort;
+    }
+
+    const created = await createPrototype(caller.uid, body);
+    const href = prototypePath(created.id);
+    const templateLabel =
+      created.template === 'node-sqlite' ? 'Node + SQLite' : 'Vite + React';
+    return {
+      cardState: 'succeeded',
+      generationId: null,
+      itemId: created.id,
+      targetRoute: href,
+      cardTitle: created.title,
+      cardMeta: `${templateLabel} · Live prototype`,
+      progressMessage: null,
+      cardActions: [{ kind: 'open-route', label: 'Open prototype', href }],
+    };
+  },
+
+  async drive_prototype({ caller, validatedInput }) {
+    const prototypeId =
+      typeof validatedInput.prototypeId === 'string' ? validatedInput.prototypeId.trim() : '';
+    const prompt = typeof validatedInput.prompt === 'string' ? validatedInput.prompt.trim() : '';
+    if (!prototypeId || !validMediaId(prototypeId) || !prompt) {
+      throw new ChatConfirmError(
+        400,
+        'invalid_staged_input',
+        'Missing target prototype ID or agent driving prompt.',
+      );
+    }
+
+    const existing = await getPrototype(caller.uid, prototypeId);
+    const turnBody: Record<string, unknown> = {
+      userPrompt: prompt,
+      status: 'pending',
+      executionMode: 'agent',
+    };
+    if (Array.isArray(validatedInput.references) && validatedInput.references.length > 0) {
+      turnBody.references = validatedInput.references;
+    }
+    if (typeof validatedInput.model === 'string') {
+      turnBody.model = validatedInput.model;
+    }
+    if (typeof validatedInput.effort === 'string') {
+      turnBody.effort = validatedInput.effort;
+    }
+
+    const saved = await savePrototypeTurn(caller.uid, existing.id, turnBody);
+    const href = prototypePath(existing.id);
+    return {
+      cardState: 'succeeded',
+      generationId: saved.turn.id,
+      itemId: existing.id,
+      targetRoute: href,
+      cardTitle: existing.title,
+      cardMeta: 'Agent UI run queued · Live prototype',
+      progressMessage: null,
+      cardActions: [{ kind: 'open-route', label: 'Open prototype', href }],
+    };
+  },
 };
 
 const inFlightConfirmations = new Map<string, Promise<ConfirmStagedChatActionResult>>();
@@ -611,6 +706,7 @@ export async function confirmStagedChatAction(
   const { caller, callId, origin, signal } = params;
   const chatStore = params.store ?? getServerChatStore();
   const treeStore = params.treeStore ?? getServerTreeStore();
+  const prototypeTurnStore = params.prototypeTurnStore ?? getServerPrototypeTurnStore();
 
   if (!hasScope(caller, 'chat:use')) {
     throw new ChatConfirmError(403, 'insufficient_scope', 'This API key cannot chat use.');
@@ -654,12 +750,19 @@ export async function confirmStagedChatAction(
     }
 
     if (staged.state === 'submitted') {
-      const existingCard = await chatStore.getMessageActionCard(
-        caller.uid,
-        staged.threadId,
-        staged.messageId,
-        staged.callId,
-      );
+      const existingCard = staged.prototypeId
+        ? await prototypeTurnStore.getTurnActionCard(
+            caller.uid,
+            staged.prototypeId,
+            staged.messageId,
+            staged.callId,
+          )
+        : await chatStore.getMessageActionCard(
+            caller.uid,
+            staged.threadId,
+            staged.messageId,
+            staged.callId,
+          );
       return {
         action: staged,
         card: existingCard,
@@ -701,28 +804,56 @@ export async function confirmStagedChatAction(
       if (error instanceof TreeOpError) {
         throw new ChatConfirmError(error.status, error.code, error.message);
       }
+      if (error instanceof PrototypeError) {
+        throw new ChatConfirmError(error.status, error.code, error.message);
+      }
       throw error;
     }
 
     const now = Date.now();
+    const applyCardFields = (currentCard: ActionCardPart): ActionCardPart => ({
+      ...currentCard,
+      ...(outcome.cardTitle ? { title: outcome.cardTitle } : {}),
+      ...(outcome.cardMeta ? { meta: outcome.cardMeta } : {}),
+      state: outcome.cardState,
+      generationId: outcome.generationId,
+      itemId: outcome.itemId,
+      targetRoute: outcome.targetRoute ?? currentCard.targetRoute ?? null,
+      progressMessage: outcome.progressMessage ?? null,
+      errorMessage: null,
+      cardActions: outcome.cardActions,
+    });
+
+    if (staged.prototypeId) {
+      const updatedProtoCard = await prototypeTurnStore.updateTurnActionCard(
+        caller.uid,
+        staged.prototypeId,
+        staged.messageId,
+        staged.callId,
+        applyCardFields,
+      );
+      const finalProtoAction = await chatStore.putStagedAction(caller.uid, {
+        ...staged,
+        state: 'submitted',
+        generationId: outcome.generationId,
+        resultItemId: outcome.itemId,
+        targetRoute: outcome.targetRoute,
+        updatedAt: now,
+      });
+      return {
+        action: finalProtoAction,
+        card: updatedProtoCard,
+        replayed: false,
+      };
+    }
+
     const updated = await chatStore.updateMessageActionCard(
       caller.uid,
       staged.threadId,
       staged.messageId,
       staged.callId,
       (currentCard) => ({
-        card: {
-          ...currentCard,
-          ...(outcome.cardTitle ? { title: outcome.cardTitle } : {}),
-          ...(outcome.cardMeta ? { meta: outcome.cardMeta } : {}),
-          state: outcome.cardState,
-          generationId: outcome.generationId,
-          itemId: outcome.itemId,
-          targetRoute: outcome.targetRoute ?? currentCard.targetRoute ?? null,
-          progressMessage: outcome.progressMessage ?? null,
-          errorMessage: null,
-          cardActions: outcome.cardActions,
-        },
+        card: applyCardFields(currentCard),
         actionPatch: {
           state: 'submitted',
           generationId: outcome.generationId,
@@ -758,4 +889,130 @@ export async function confirmStagedChatAction(
   } finally {
     inFlightConfirmations.delete(lockKey);
   }
+}
+
+export interface CancelStagedChatActionParams {
+  caller: Caller;
+  callId: string;
+  store?: ChatStorePort;
+  prototypeTurnStore?: PrototypeTurnStorePort;
+}
+
+export interface CancelStagedChatActionResult {
+  action: ChatStagedAction;
+  card: ActionCardPart | null;
+  replayed: boolean;
+}
+
+export async function cancelStagedChatAction(
+  params: CancelStagedChatActionParams,
+): Promise<CancelStagedChatActionResult> {
+  const { caller, callId } = params;
+  const chatStore = params.store ?? getServerChatStore();
+  const prototypeTurnStore = params.prototypeTurnStore ?? getServerPrototypeTurnStore();
+
+  if (!hasScope(caller, 'chat:use')) {
+    throw new ChatConfirmError(403, 'insufficient_scope', 'This API key cannot chat use.');
+  }
+
+  let staged: ChatStagedAction | null;
+  try {
+    staged = await chatStore.getStagedAction(caller.uid, callId);
+  } catch (err) {
+    if (err instanceof ChatStoreError) {
+      throw new ChatConfirmError(err.status, err.code, err.message);
+    }
+    throw err;
+  }
+
+  if (!staged || staged.ownerUid !== caller.uid) {
+    throw new ChatConfirmError(404, 'not_found', 'That staged action is not available to you.');
+  }
+
+  if (staged.state === 'submitted') {
+    throw new ChatConfirmError(
+      409,
+      'action_already_submitted',
+      'That staged action was already confirmed.',
+    );
+  }
+
+  if (staged.state === 'canceled') {
+    const existingCard = staged.prototypeId
+      ? await prototypeTurnStore.getTurnActionCard(
+          caller.uid,
+          staged.prototypeId,
+          staged.messageId,
+          staged.callId,
+        )
+      : await chatStore.getMessageActionCard(
+          caller.uid,
+          staged.threadId,
+          staged.messageId,
+          staged.callId,
+        );
+    return {
+      action: staged,
+      card: existingCard,
+      replayed: true,
+    };
+  }
+
+  const now = Date.now();
+  const applyCanceledFields = (currentCard: ActionCardPart): ActionCardPart => ({
+    ...currentCard,
+    state: 'canceled',
+    progressMessage: null,
+    errorMessage: null,
+    cardActions: [],
+  });
+
+  if (staged.prototypeId) {
+    const updatedProtoCard = await prototypeTurnStore.updateTurnActionCard(
+      caller.uid,
+      staged.prototypeId,
+      staged.messageId,
+      staged.callId,
+      applyCanceledFields,
+    );
+    const finalProtoAction = await chatStore.putStagedAction(caller.uid, {
+      ...staged,
+      state: 'canceled',
+      updatedAt: now,
+    });
+    return {
+      action: finalProtoAction,
+      card: updatedProtoCard,
+      replayed: false,
+    };
+  }
+
+  const updated = await chatStore.updateMessageActionCard(
+    caller.uid,
+    staged.threadId,
+    staged.messageId,
+    staged.callId,
+    (currentCard) => ({
+      card: applyCanceledFields(currentCard),
+      actionPatch: {
+        state: 'canceled',
+        updatedAt: now,
+      },
+    }),
+  );
+
+  let finalAction = updated.action;
+  if (!finalAction || finalAction.state !== 'canceled') {
+    finalAction = await chatStore.putStagedAction(caller.uid, {
+      ...staged,
+      state: 'canceled',
+      updatedAt: now,
+    });
+  }
+
+  return {
+    action: finalAction,
+    card: updated.card,
+    replayed: false,
+  };
 }

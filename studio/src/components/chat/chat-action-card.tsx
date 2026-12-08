@@ -18,6 +18,7 @@ import type {
   ActionCardState,
   CardActionDescriptor,
   ChatResultPart,
+  ConfirmStagedActionOverrides,
   StagedMediaDeliveryMode,
   StoredChatMessage,
 } from "@/lib/chat/types";
@@ -31,6 +32,12 @@ export type ChatActionCardPart = Extract<ChatResultPart, { kind: "action-card" }
 
 export interface ChatActionCardProps {
   part: ChatActionCardPart;
+  onConfirmAction?: (
+    callId: string,
+    overrides?: ConfirmStagedActionOverrides,
+  ) => Promise<void> | void;
+  onCancelAction?: (callId: string) => Promise<void> | void;
+  onRunClientAction?: (descriptor: CardActionDescriptor) => void;
 }
 
 function phasePercent(phase: string, status: string): number {
@@ -250,7 +257,12 @@ function formatMetaForMode(
   return stripped ? `${prefix} · ${stripped}` : prefix;
 }
 
-export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
+export function ChatActionCard({
+  part,
+  onConfirmAction,
+  onCancelAction,
+  onRunClientAction,
+}: ChatActionCardProps): JSX.Element {
   const chat = useOptionalChat();
   const activeActivityCount = useActiveImageCount();
   const activeView = useActiveChatViewContext();
@@ -265,20 +277,24 @@ export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
   const [selectedModeOverride, setSelectedModeOverride] =
     useState<StagedMediaDeliveryMode | null>(null);
 
-  useEffect(() => {
-    if (part.state === "failed" || part.state === "staged") {
-      setLiveState(null);
-      if (part.state === "staged") {
-        setLiveError(null);
-      }
-    }
-  }, [part.state]);
+  const isPropAuthoritativeState =
+    part.state === "staged" ||
+    part.state === "failed" ||
+    part.state === "canceled" ||
+    part.state === "succeeded";
 
-  const effectiveState: ActionCardState = liveState ?? part.state;
+  const effectiveState: ActionCardState = isPropAuthoritativeState
+    ? part.state
+    : (liveState ?? part.state);
   const effectiveItemId = liveItemId ?? part.itemId ?? null;
   const effectiveProgressPct = liveProgressPct ?? part.progressPercent ?? null;
   const effectiveProgressMsg = liveProgressMsg ?? part.progressMessage ?? null;
-  const effectiveError = liveError ?? part.errorMessage ?? null;
+  const effectiveError =
+    part.state === "staged" || part.state === "canceled"
+      ? (part.errorMessage ?? null)
+      : (liveError ?? part.errorMessage ?? null);
+  const chatAmbientMuted = chat?.ambientMuted ?? false;
+  const chatMessages = chat?.messages;
 
   const effectiveRevisionTarget = useMemo<ActionCardRevisionTarget | null>(() => {
     if (part.revisionTarget) return part.revisionTarget;
@@ -288,7 +304,7 @@ export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
     if (!supportedModes) return null;
 
     if (
-      !chat?.ambientMuted &&
+      !chatAmbientMuted &&
       activeView &&
       activeView.surface === part.mediaType &&
       "itemId" in activeView &&
@@ -304,8 +320,8 @@ export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
       };
     }
 
-    if (chat?.messages && chat.messages.length > 0) {
-      return findThreadFallbackTarget(chat.messages, part.mediaType, part.callId);
+    if (chatMessages && chatMessages.length > 0) {
+      return findThreadFallbackTarget(chatMessages, part.mediaType, part.callId);
     }
 
     return null;
@@ -315,8 +331,8 @@ export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
     part.title,
     part.callId,
     effectiveState,
-    chat?.ambientMuted,
-    chat?.messages,
+    chatAmbientMuted,
+    chatMessages,
     activeView,
   ]);
 
@@ -418,6 +434,7 @@ export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
 
   const visibleActions: CardActionDescriptor[] = part.cardActions.filter((act) => {
     if (act.kind === "confirm") return effectiveState === "staged";
+    if (act.kind === "cancel") return effectiveState === "staged";
     if (act.kind === "edit-in-studio") return effectiveState === "staged";
     return true;
   });
@@ -468,14 +485,35 @@ export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
         )
       : part.meta;
 
+  const confirmFn = onConfirmAction ?? chat?.confirmCardAction;
+  const cancelFn = onCancelAction ?? chat?.cancelCardAction;
+  const runClientActionFn = onRunClientAction ?? chat?.runCardClientAction;
+  const showDefaultCancelButton =
+    effectiveState === "staged" &&
+    Boolean(cancelFn) &&
+    !visibleActions.some((act) => act.kind === "cancel");
+
+  const handleCancelClick = async () => {
+    if (!cancelFn || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      await cancelFn(part.callId);
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
   const handleActionClick = async (descriptor: CardActionDescriptor) => {
-    if (!chat) return;
+    if (descriptor.kind === "cancel") {
+      await handleCancelClick();
+      return;
+    }
     if (descriptor.kind === "confirm") {
-      if (confirmBusy) return;
+      if (!confirmFn || confirmBusy) return;
       setConfirmBusy(true);
       try {
         if (effectiveRevisionTarget) {
-          await chat.confirmCardAction(part.callId, {
+          await confirmFn(part.callId, {
             deliveryMode: selectedMode,
             targetItemId:
               selectedMode === "new_item" ? null : effectiveRevisionTarget.itemId,
@@ -485,25 +523,26 @@ export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
                 : null,
           });
         } else {
-          await chat.confirmCardAction(part.callId);
+          await confirmFn(part.callId);
         }
       } finally {
         setConfirmBusy(false);
       }
       return;
     }
+    if (!runClientActionFn) return;
     if (descriptor.kind === "edit-in-studio" && effectiveRevisionTarget && part.mediaType) {
       const targetHref =
         selectedMode === "new_item"
           ? `/studio/${part.mediaType === "narration" ? "" : part.mediaType}`.replace(/\/$/, "")
           : mediaRouteForItem(part.mediaType, effectiveRevisionTarget.itemId);
-      chat.runCardClientAction({
+      runClientActionFn({
         ...descriptor,
         href: targetHref,
       });
       return;
     }
-    chat.runCardClientAction(descriptor);
+    runClientActionFn(descriptor);
   };
 
   return (
@@ -632,6 +671,7 @@ export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
       ) : null}
 
       {visibleActions.length > 0 ||
+      showDefaultCancelButton ||
       Boolean(fallbackOpenRoute && !hasOpenActionAlready) ||
       showContextualInsertButton ? (
         <div className="flex flex-wrap items-center gap-1.5">
@@ -650,7 +690,17 @@ export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
               <button
                 key={`${descriptor.kind}_${index}`}
                 type="button"
-                disabled={descriptor.kind === "confirm" && confirmBusy}
+                data-testid={
+                  descriptor.kind === "confirm"
+                    ? "action-card-confirm"
+                    : descriptor.kind === "cancel"
+                      ? "action-card-cancel"
+                      : undefined
+                }
+                disabled={
+                  (descriptor.kind === "confirm" || descriptor.kind === "cancel") &&
+                  confirmBusy
+                }
                 onClick={() => void handleActionClick(descriptor)}
                 className={cn(
                   "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50",
@@ -664,11 +714,23 @@ export function ChatActionCard({ part }: ChatActionCardProps): JSX.Element {
             );
           })}
 
-          {fallbackOpenRoute && !hasOpenActionAlready && chat ? (
+          {showDefaultCancelButton ? (
+            <button
+              type="button"
+              data-testid="action-card-cancel"
+              disabled={confirmBusy}
+              onClick={() => void handleCancelClick()}
+              className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-[var(--surface-inset)] px-2.5 text-xs font-medium text-ink-muted transition-colors hover:bg-[var(--surface-subtle)] hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+            >
+              <span>Cancel</span>
+            </button>
+          ) : null}
+
+          {fallbackOpenRoute && !hasOpenActionAlready && runClientActionFn ? (
             <button
               type="button"
               onClick={() =>
-                chat.runCardClientAction({
+                runClientActionFn({
                   kind: "open-route",
                   label: "Open",
                   href: fallbackOpenRoute,

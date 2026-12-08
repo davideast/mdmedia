@@ -37,6 +37,7 @@ const VALID_SURFACES = new Set<string>([
   'composer',
   'cut',
   'storyboard',
+  'prototype',
   'library',
   'activity',
   'playlist',

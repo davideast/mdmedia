@@ -65,6 +65,20 @@ export const CHAT_SLASH_COMMANDS: readonly SlashCommandEntry[] = [
     pinMode: 'context-then-tool',
   },
   {
+    command: 'prototype',
+    toolName: 'create_prototype',
+    summary: 'Build an interactive prototype app from context',
+    argumentHint: 'Describe the interactive app or prototype to build…',
+    pinMode: 'context-then-tool',
+  },
+  {
+    command: 'drive',
+    toolName: 'drive_prototype',
+    summary: 'Drive and interact with a live prototype app',
+    argumentHint: 'Describe what the agent should click, fill, test, or capture…',
+    pinMode: 'context-then-tool',
+  },
+  {
     command: 'find',
     toolName: 'search_library',
     summary: 'Search videos, narrations, images, music, and analyses',
@@ -107,12 +121,15 @@ export function getSlashCommand(command: string | null | undefined): SlashComman
  * Filters `CHAT_SLASH_COMMANDS` when the user types `/<query>` at the start of
  * the composer. Command prefix matches rank ahead of summary keyword matches.
  */
-export function filterSlashCommands(query: string): SlashCommandEntry[] {
+export function filterSlashCommands(
+  query: string,
+  commands: readonly SlashCommandEntry[] = CHAT_SLASH_COMMANDS,
+): SlashCommandEntry[] {
   const normalized = query.trim().toLowerCase().replace(/^\//, '');
-  if (!normalized) return [...CHAT_SLASH_COMMANDS];
+  if (!normalized) return [...commands];
   const prefixMatches: SlashCommandEntry[] = [];
   const keywordMatches: SlashCommandEntry[] = [];
-  for (const entry of CHAT_SLASH_COMMANDS) {
+  for (const entry of commands) {
     if (entry.command.startsWith(normalized)) {
       prefixMatches.push(entry);
     } else if (entry.summary.toLowerCase().includes(normalized)) {
@@ -138,4 +155,54 @@ export function extractLeadingSlashCommand(rawText: string): {
     slashCommand: entry,
     remainingText: (match[2] ?? '').trim(),
   };
+}
+
+/**
+ * Studio slash commands executed server-side via `/api/v1/prototypes/[id]/studio-turn`.
+ * Client-local `/drive` is intentionally excluded here so `isPrototypeSlashCommandId`
+ * rejects `/drive` on the server endpoint while the prototype composer `/` menu exposes it.
+ */
+export const PROTOTYPE_SLASH_COMMAND_IDS: readonly SlashCommandId[] = [
+  'image',
+  'video',
+  'music',
+  'narrate',
+  'analyze',
+  'doc',
+  'find',
+  'open',
+] as const;
+
+const PROTOTYPE_SLASH_COMMAND_SET = new Set<SlashCommandId>(PROTOTYPE_SLASH_COMMAND_IDS);
+
+export const PROTOTYPE_COMPOSER_SLASH_COMMAND_IDS: readonly SlashCommandId[] = [
+  'drive',
+  ...PROTOTYPE_SLASH_COMMAND_IDS,
+] as const;
+
+const PROTOTYPE_COMPOSER_SLASH_COMMAND_SET = new Set<SlashCommandId>(
+  PROTOTYPE_COMPOSER_SLASH_COMMAND_IDS,
+);
+
+export const PROTOTYPE_SLASH_COMMANDS: readonly SlashCommandEntry[] = CHAT_SLASH_COMMANDS.filter(
+  (entry) => PROTOTYPE_COMPOSER_SLASH_COMMAND_SET.has(entry.command),
+);
+
+export function isPrototypeSlashCommandId(value: string | null | undefined): value is SlashCommandId {
+  return Boolean(value && PROTOTYPE_SLASH_COMMAND_SET.has(value.toLowerCase() as SlashCommandId));
+}
+
+export function filterPrototypeSlashCommands(query: string): SlashCommandEntry[] {
+  return filterSlashCommands(query, PROTOTYPE_SLASH_COMMANDS);
+}
+
+export function extractLeadingPrototypeSlashCommand(rawText: string): {
+  slashCommand: SlashCommandEntry | null;
+  remainingText: string;
+} {
+  const parsed = extractLeadingSlashCommand(rawText);
+  if (!parsed.slashCommand || !PROTOTYPE_COMPOSER_SLASH_COMMAND_SET.has(parsed.slashCommand.command)) {
+    return { slashCommand: null, remainingText: rawText };
+  }
+  return parsed;
 }

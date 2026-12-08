@@ -23,9 +23,21 @@ const localEnv = path.join(STUDIO_DIR, '.env.local');
 if (fs.existsSync(localEnv)) process.loadEnvFile(localEnv);
 
 const PID_FILE = path.join(STUDIO_DIR, '.dev.pid');
+const RUNTIME_PID_FILE = path.join(STUDIO_DIR, '.dev.runtime.pid');
 const LOG_FILE = path.join(STUDIO_DIR, '.dev.log');
 const PORT = process.env.PORT || '3000';
 const PYRIC_PORT = process.env.MDMEDIA_PYRIC_PORT || '3473';
+const PROTOTYPE_RUNTIME_PORT = process.env.PROTOTYPE_RUNTIME_PORT || '3102';
+const PROTOTYPE_PREVIEW_PORT = process.env.PROTOTYPE_PREVIEW_PORT || '3103';
+
+function isPortListening(port) {
+  try {
+    const raw = execSync(`lsof -ti :${port}`, { encoding: 'utf8' }).trim();
+    return Boolean(raw);
+  } catch {
+    return false;
+  }
+}
 
 function killPortListeners(port) {
   try {
@@ -109,6 +121,28 @@ async function start() {
   const logFd = fs.openSync(LOG_FILE, 'a');
   const timestamp = new Date().toISOString();
   fs.writeSync(logFd, `\n\n=== Studio Dev Server started at ${timestamp} (Port ${PORT}) ===\n\n`);
+
+  // Start the companion prototype runtime/preview servers (:3102 / :3103) if not already listening.
+  if (!isPortListening(PROTOTYPE_RUNTIME_PORT) && !isPortListening(PROTOTYPE_PREVIEW_PORT)) {
+    const runtimeLogFd = fs.openSync(LOG_FILE, 'a');
+    const runtimeChild = spawn(
+      process.execPath,
+      [path.join(STUDIO_DIR, 'scripts', 'prototype-runtime-server.mjs')],
+      {
+        cwd: STUDIO_DIR,
+        detached: true,
+        stdio: ['ignore', runtimeLogFd, runtimeLogFd],
+        env: {
+          ...process.env,
+          PROTOTYPE_RUNTIME_PORT,
+          PROTOTYPE_PREVIEW_PORT,
+        },
+      },
+    );
+    fs.closeSync(runtimeLogFd);
+    fs.writeFileSync(RUNTIME_PID_FILE, `${runtimeChild.pid}\n`, 'utf8');
+    runtimeChild.unref();
+  }
 
   console.log(`[studio-dev] Launching pyric sandbox --hosted -- next dev --port ${PORT}...`);
 
@@ -211,8 +245,20 @@ async function stop() {
     fs.unlinkSync(PID_FILE);
   } catch {}
 
+  if (fs.existsSync(RUNTIME_PID_FILE)) {
+    try {
+      const runtimePid = parseInt(fs.readFileSync(RUNTIME_PID_FILE, 'utf8').trim(), 10);
+      if (runtimePid > 0 && isPidAlive(runtimePid)) {
+        try { process.kill(runtimePid, 'SIGTERM'); } catch {}
+      }
+      fs.unlinkSync(RUNTIME_PID_FILE);
+    } catch {}
+  }
+
   killPortListeners(PORT);
   killPortListeners(PYRIC_PORT);
+  killPortListeners(PROTOTYPE_RUNTIME_PORT);
+  killPortListeners(PROTOTYPE_PREVIEW_PORT);
 
   console.log(`[studio-dev] Server stopped successfully.`);
 }

@@ -74,6 +74,10 @@ const HASH_PREFIX_ALIASES: Readonly<Record<string, ChatReferenceKind>> = {
   prop: 'character',
   playlist: 'playlist',
   playlists: 'playlist',
+  proto: 'prototype',
+  prototype: 'prototype',
+  prototypes: 'prototype',
+  app: 'prototype',
 };
 
 export function isChatReferenceKind(value: unknown): value is ChatReferenceKind {
@@ -99,6 +103,7 @@ export function categoryForReferenceKind(kind: ChatReferenceKind): Exclude<ChatR
     case 'production':
     case 'cut':
     case 'storyboard':
+    case 'prototype':
       return 'production';
     case 'character':
       return 'characters';
@@ -146,6 +151,8 @@ export function referenceKindLabel(
       return characterKind === 'thing' ? 'Prop character' : 'Character';
     case 'playlist':
       return 'Playlist';
+    case 'prototype':
+      return 'Prototype';
   }
 }
 
@@ -180,6 +187,8 @@ export function referenceKindShortBadge(
       return characterKind === 'thing' ? 'PROP' : 'CHAR';
     case 'playlist':
       return 'LIST';
+    case 'prototype':
+      return 'PROTO';
   }
 }
 
@@ -206,6 +215,8 @@ export function recommendedToolForReferenceKind(kind: ChatReferenceKind): string
       return 'read_character';
     case 'playlist':
       return 'read_playlist';
+    case 'prototype':
+      return 'read_prototype';
   }
 }
 
@@ -276,6 +287,8 @@ export function routeForEntityReference(
       return subId ? `#character:${id}@${subId}` : `#character:${id}`;
     case 'playlist':
       return `/playlists?id=${encodedId}`;
+    case 'prototype':
+      return `/prototypes/${encodedId}`;
   }
 }
 
@@ -309,6 +322,7 @@ export function formatChatEntityUri(input: {
     case 'production':
     case 'storyboard':
     case 'playlist':
+    case 'prototype':
       return `mdmedia://${input.kind}/${encodeURIComponent(cleanId)}`;
   }
 }

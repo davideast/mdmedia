@@ -55,7 +55,9 @@ const { renderToStaticMarkup } = (await import(
 describe("Slash commands filtering & extraction", () => {
   it("ranks prefix matches ahead of summary keyword matches", () => {
     const all = filterSlashCommands("");
-    expect(all.length).toBe(10);
+    expect(all.length).toBe(12);
+    expect(all.some((entry) => entry.command === "prototype")).toBe(true);
+    expect(all.some((entry) => entry.command === "drive")).toBe(true);
 
     const anMatches = filterSlashCommands("/an");
     expect(anMatches[0]?.command).toBe("analyze");

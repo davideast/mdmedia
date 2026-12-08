@@ -1,6 +1,6 @@
 ## Local development
 
-Studio runs on Next.js with a local Pyric Node hosted sandbox. Node 22.15+, Bun, and npm are required. Pyric can come from a local checkout or the pinned npm archives below. From the repository root:
+Studio runs on Next.js with a local Pyric Node hosted sandbox. Node 22.15+, Bun, and npm are required. Pyric installs from the npm `exp` dist-tag declared in `package.json` (or from a local checkout if testing unpublished Pyric changes). From the repository root:
 
 ```bash
 bun install
@@ -9,21 +9,18 @@ npm pack
 npm --prefix functions install
 npm --prefix functions run build
 cd studio
-bash ~/repos/davideast/pyric/.agents/skills/pyric-node-host/scripts/pack-local.sh ~/repos/davideast/pyric .pyric-local
 npm install
 npm run dev:bg
 ```
 
-Open [http://localhost:3000](http://localhost:3000). The hosted sandbox listens on `http://localhost:3473` and stores its data in `studio/.pyric/state/hosted/`. Run `npm run dev:status`, `npm run dev:logs`, or `npm run dev:stop` from `studio/` to manage the server. The local Pyric tarballs in `.pyric-local/` are ignored by Git; rebuild them after updating the Pyric checkout. If Pyric's version changes, update the four `file:.pyric-local/*.tgz` entries in `package.json` to match.
+Open [http://localhost:3000](http://localhost:3000). The hosted sandbox listens on `http://localhost:3473` and stores its data in `studio/.pyric/state/hosted/`. Run `npm run dev:status`, `npm run dev:logs`, or `npm run dev:stop` from `studio/` to manage the server.
 
 Set `GEMINI_API_KEY` in `studio/.env` for narration synthesis. The browser Firebase settings in `.env.local.example` are needed when connecting to the real Firebase project. Set `MDMEDIA_ALLOWED_DEV_ORIGINS` to a comma-separated list of Tailscale hostnames when using the development server through Tailscale.
 
-If you don't need unpublished Pyric changes, the exact tarballs referenced by
-`package.json` are also available from npm. Instead of packing a local checkout:
+When testing unpublished local Pyric changes instead of the npm `exp` dist-tag, pack a local checkout into `.pyric-local` (ignored by Git) and point `package.json` at those archives temporarily:
 
 ```bash
-mkdir -p .pyric-local
-npm pack @pyric/cli@0.1.0-alpha.24 pyric@0.1.0-alpha.24 pyric-admin@0.1.0-alpha.24 create-pyric@0.1.0-alpha.24 --pack-destination .pyric-local --ignore-scripts
+bash ~/repos/davideast/pyric/.agents/skills/pyric-node-host/scripts/pack-local.sh ~/repos/davideast/pyric .pyric-local
 ```
 
 ### Tailscale on Windows with mirrored WSL networking
@@ -361,7 +358,7 @@ The standard production build uses webpack, matching hosted builds; Next
 16.3.5 Turbopack currently fails resolving its generated Google Font modules.
 The existing fonts require network access at build time.
 
-CI builds the root package, fetches the four pinned Pyric archives from npm,
+CI builds the root package, installs the Pyric `exp` packages from npm,
 installs Studio, generates Next route types, checks TypeScript and the structural-rule fixtures,
 and builds Studio plus its offline worker. No API keys, paid media generations,
 or running personal sandbox are required. Keep the Pyric versions in the CI

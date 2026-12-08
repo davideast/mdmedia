@@ -1,0 +1,1349 @@
+import { buildContainerPreviewClientScript } from '@inbrowser/driver';
+
+/**
+ * Guest preview bootstrap helpers injected via `PreviewOptions.clientScript`
+ * (`/__inbrowser__/preview-client.js`) alongside `@inbrowser/driver`'s preload:
+ *
+ * 1. ESbuild object-spread / rest helpers (`__spreadValues`, `__spreadProps`, `__objRest`)
+ *    for pre-bundled ESM dependencies inside in-browser Vite.
+ * 2. Cross-origin HTTP status probe responder (`mdmedia.prototype-preview-probe`) so
+ *    Studio can verify 200 vs 5xx status on preview routes.
+ * 3. Fallback runtime error & Vite overlay forwarder (`mdmedia.prototype-preview-error`)
+ *    for streaming verification and the floating preview issue banner.
+ * 4. Practice-mode registry (`window.__driver = { probes, controllers, schemas }`),
+ *    declarative parameter-table `requestAnimationFrame` policy runner (`window.__studioPractice`),
+ *    and `postMessage` RPC responder (`mdmedia.prototype-practice-rpc` -> `mdmedia.prototype-practice-rpc-result`).
+ */
+export const STUDIO_PREVIEW_EXTRA_CLIENT_SCRIPT = `;(function () {
+  if (typeof window === 'undefined') return;
+  var __defProp = Object.defineProperty;
+  var __defProps = Object.defineProperties;
+  var __getOwnPropDescs = Object.getOwnPropertyDescriptors;
+  var __getOwnPropSymbols = Object.getOwnPropertySymbols;
+  var __hasOwnProp = Object.prototype.hasOwnProperty;
+  var __propIsEnum = Object.prototype.propertyIsEnumerable;
+  var __defNormalProp = function (obj, key, value) {
+    return key in obj
+      ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value: value })
+      : (obj[key] = value);
+  };
+  if (typeof window.__spreadValues !== 'function') {
+    window.__spreadValues = function (a, b) {
+      for (var prop in (b || (b = {}))) {
+        if (__hasOwnProp.call(b, prop)) __defNormalProp(a, prop, b[prop]);
+      }
+      if (__getOwnPropSymbols) {
+        var syms = __getOwnPropSymbols(b);
+        for (var i = 0; i < syms.length; i++) {
+          if (__propIsEnum.call(b, syms[i])) __defNormalProp(a, syms[i], b[syms[i]]);
+        }
+      }
+      return a;
+    };
+  }
+  if (typeof window.__spreadProps !== 'function') {
+    window.__spreadProps = function (a, b) {
+      return __defProps(a, __getOwnPropDescs(b));
+    };
+  }
+  if (typeof window.__objRest !== 'function') {
+    window.__objRest = function (source, exclude) {
+      var target = {};
+      for (var prop in source) {
+        if (__hasOwnProp.call(source, prop) && exclude.indexOf(prop) < 0) target[prop] = source[prop];
+      }
+      if (source != null && __getOwnPropSymbols) {
+        var syms = __getOwnPropSymbols(source);
+        for (var i = 0; i < syms.length; i++) {
+          if (exclude.indexOf(syms[i]) < 0 && __propIsEnum.call(source, syms[i])) {
+            target[syms[i]] = source[syms[i]];
+          }
+        }
+      }
+      return target;
+    };
+  }
+  if (!window.__mdmediaPreviewErrorBridgeInstalled) {
+    window.__mdmediaPreviewErrorBridgeInstalled = true;
+    function send(kind, message) {
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(
+            {
+              channel: 'mdmedia.prototype-preview-error',
+              kind: kind,
+              message: String(message || '').slice(0, 1200),
+            },
+            '*'
+          );
+        }
+      } catch (_) {}
+    }
+    window.addEventListener('error', function (ev) {
+      var detail = ev && ev.error && ev.error.stack ? ev.error.stack : (ev && ev.message) || 'Runtime error';
+      send('error', detail);
+    });
+    window.addEventListener('unhandledrejection', function (ev) {
+      var reason = ev && ev.reason;
+      var detail = reason && reason.stack ? reason.stack : String(reason || 'Unhandled promise rejection');
+      send('unhandledrejection', detail);
+    });
+    if (typeof MutationObserver === 'function') {
+      var observer = new MutationObserver(function () {
+        var overlay = document.querySelector('vite-error-overlay');
+        if (!overlay) return;
+        var text = overlay.shadowRoot ? overlay.shadowRoot.textContent : overlay.textContent;
+        if (text && text.trim()) send('vite-overlay', '[vite-overlay] ' + text.trim());
+      });
+      if (document.documentElement) {
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+      }
+    }
+  }
+  if (!window.__mdmediaPreviewProbeInstalled) {
+    window.__mdmediaPreviewProbeInstalled = true;
+    window.addEventListener('message', function (ev) {
+      var data = ev && ev.data;
+      if (!data || data.channel !== 'mdmedia.prototype-preview-probe' || !data.requestId) return;
+      var probePath = String(data.path || './');
+      fetch(probePath, { cache: 'no-store' })
+        .then(function (res) {
+          if (res.status >= 500) {
+            return res.text().then(function (txt) {
+              return { status: res.status, body: String(txt || '').slice(0, 1200) };
+            });
+          }
+          return { status: res.status, body: '' };
+        })
+        .catch(function () {
+          return { status: 0, body: '' };
+        })
+        .then(function (out) {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(
+              {
+                channel: 'mdmedia.prototype-preview-probe-result',
+                requestId: data.requestId,
+                status: out.status,
+                body: out.body,
+              },
+              '*'
+            );
+          }
+        });
+    });
+  }
+  if (!window.__mdmediaPracticeBridgeInstalled) {
+    window.__mdmediaPracticeBridgeInstalled = true;
+    var drv = window.__driver && typeof window.__driver === 'object' ? window.__driver : {};
+    if (!drv.probes || typeof drv.probes !== 'object') drv.probes = {};
+    if (!drv.controllers || typeof drv.controllers !== 'object') drv.controllers = {};
+    if (!drv.schemas || typeof drv.schemas !== 'object') drv.schemas = {};
+    window.__driver = drv;
+
+    var FORBIDDEN_KEYS = {
+      code: true,
+      fn: true,
+      script: true,
+      eval: true,
+      body: true,
+      expression: true,
+      function: true,
+    };
+
+    var DEFAULT_RUNNER_SCHEMA = {
+      gapJumpLeadPx: { type: 'number', min: 0, max: 100, baseline: 8 },
+      leadSpeedScaleMs: { type: 'number', min: 0, max: 120, baseline: 0 },
+      crumbleExtraLeadPx: { type: 'number', min: 0, max: 60, baseline: 0 },
+      jumpHoldBaseMs: { type: 'number', min: 40, max: 380, baseline: 70 },
+      jumpHoldPerGapMs: { type: 'number', min: 0, max: 8, baseline: 0 },
+      jumpHoldPerClimbMs: { type: 'number', min: 0, max: 10, baseline: 0 },
+      springMode: { type: 'enum', values: ['ignore', 'ride', 'dive_pad'], baseline: 'ignore' },
+      walkerJumpDistPx: { type: 'number', min: 0, max: 130, baseline: 0 },
+      walkerHoldMs: { type: 'number', min: 50, max: 340, baseline: 120 },
+      overshootDiveMarginPx: { type: 'number', min: 0, max: 40, baseline: 0 },
+    };
+
+    function makePracticeError(code, message) {
+      var err = new Error(message);
+      err.code = code;
+      return err;
+    }
+
+    function clampNum(v, min, max) {
+      return Math.min(max, Math.max(min, v));
+    }
+
+    function round2(v) {
+      return Math.round(v * 100) / 100;
+    }
+
+    function round3(v) {
+      return Math.round(v * 1000) / 1000;
+    }
+
+    function listProbeNames() {
+      var keys = Object.keys(drv.probes || {});
+      var out = [];
+      for (var i = 0; i < keys.length; i++) {
+        if (typeof drv.probes[keys[i]] === 'function') out.push(keys[i]);
+      }
+      return out;
+    }
+
+    function resolveProbeName(requested) {
+      var names = listProbeNames();
+      if (typeof requested === 'string' && requested.trim()) {
+        var target = requested.trim();
+        if (typeof drv.probes[target] !== 'function') {
+          throw makePracticeError(
+            'NO_PRACTICE_PROBE',
+            'Practice probe "' + target + '" is not registered. Available probes: ' + (names.join(', ') || 'none')
+          );
+        }
+        return target;
+      }
+      if (names.length === 0) {
+        throw makePracticeError(
+          'NO_PRACTICE_PROBE',
+          'No practice probes are registered on window.__driver.probes.'
+        );
+      }
+      if (names.length > 1) {
+        throw makePracticeError(
+          'AMBIGUOUS_PRACTICE_PROBE',
+          'Multiple practice probes are registered (' + names.join(', ') + '); specify probe explicitly.'
+        );
+      }
+      return names[0];
+    }
+
+    function parseDeclarativePolicy(rawPolicy, schemaObj) {
+      if (rawPolicy === undefined || rawPolicy === null) {
+        rawPolicy = {};
+      }
+      if (typeof rawPolicy !== 'object' || Array.isArray(rawPolicy)) {
+        throw makePracticeError(
+          'INVALID_PRACTICE_POLICY',
+          'Policy must be a declarative JSON parameter object; functions and code strings are forbidden.'
+        );
+      }
+      var keys = Object.keys(rawPolicy);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var v = rawPolicy[k];
+        if (FORBIDDEN_KEYS[k]) {
+          throw makePracticeError(
+            'INVALID_PRACTICE_POLICY',
+            'Executable policy field "' + k + '" is forbidden; supply numeric, boolean, or tactic enum parameters only.'
+          );
+        }
+        if (typeof v === 'function') {
+          throw makePracticeError(
+            'INVALID_PRACTICE_POLICY',
+            'Function value at "' + k + '" is forbidden; supply JSON primitives only.'
+          );
+        }
+        if (typeof v === 'object' && v !== null) {
+          throw makePracticeError(
+            'INVALID_PRACTICE_POLICY',
+            'Nested object/array value at "' + k + '" is forbidden; supply flat scalar parameter-table entries only.'
+          );
+        }
+      }
+
+      var paramDefs = {};
+      var defKeys = Object.keys(DEFAULT_RUNNER_SCHEMA);
+      for (var d = 0; d < defKeys.length; d++) {
+        paramDefs[defKeys[d]] = DEFAULT_RUNNER_SCHEMA[defKeys[d]];
+      }
+      if (schemaObj && schemaObj.parameters && typeof schemaObj.parameters === 'object') {
+        var customKeys = Object.keys(schemaObj.parameters);
+        for (var c = 0; c < customKeys.length; c++) {
+          var ck = customKeys[c];
+          if (schemaObj.parameters[ck] && typeof schemaObj.parameters[ck] === 'object') {
+            paramDefs[ck] = schemaObj.parameters[ck];
+          }
+        }
+      }
+
+      var resolved = {};
+      var allParamNames = Object.keys(paramDefs);
+      for (var p = 0; p < allParamNames.length; p++) {
+        var name = allParamNames[p];
+        var spec = paramDefs[name];
+        var provided = rawPolicy[name];
+        if (provided === undefined) {
+          resolved[name] = spec.baseline;
+          continue;
+        }
+        if (spec.type === 'number') {
+          if (typeof provided !== 'number' || !Number.isFinite(provided)) {
+            throw makePracticeError(
+              'INVALID_PRACTICE_POLICY',
+              'Policy parameter "' + name + '" must be a finite number.'
+            );
+          }
+          var minV = typeof spec.min === 'number' ? spec.min : -Infinity;
+          var maxV = typeof spec.max === 'number' ? spec.max : Infinity;
+          resolved[name] = clampNum(provided, minV, maxV);
+        } else if (spec.type === 'enum') {
+          var allowed = Array.isArray(spec.values) ? spec.values : [];
+          if (typeof provided !== 'string' || allowed.indexOf(provided) < 0) {
+            throw makePracticeError(
+              'INVALID_PRACTICE_POLICY',
+              'Policy parameter "' + name + '" must be one of: ' + allowed.join(', ') + '.'
+            );
+          }
+          resolved[name] = provided;
+        } else if (spec.type === 'boolean') {
+          if (typeof provided !== 'boolean') {
+            throw makePracticeError(
+              'INVALID_PRACTICE_POLICY',
+              'Policy parameter "' + name + '" must be a boolean.'
+            );
+          }
+          resolved[name] = provided;
+        } else {
+          resolved[name] = provided;
+        }
+      }
+
+      for (var j = 0; j < keys.length; j++) {
+        var extraKey = keys[j];
+        if (!__hasOwnProp.call(resolved, extraKey)) {
+          var extraVal = rawPolicy[extraKey];
+          if (
+            typeof extraVal !== 'number' &&
+            typeof extraVal !== 'boolean' &&
+            typeof extraVal !== 'string'
+          ) {
+            throw makePracticeError(
+              'INVALID_PRACTICE_POLICY',
+              'Unsupported value type for policy parameter "' + extraKey + '".'
+            );
+          }
+          if (typeof extraVal === 'string' && extraVal.length > 64) {
+            throw makePracticeError(
+              'INVALID_PRACTICE_POLICY',
+              'String policy parameter "' + extraKey + '" exceeds maximum enum token length (64).'
+            );
+          }
+          resolved[extraKey] = extraVal;
+        }
+      }
+
+      return resolved;
+    }
+
+    function buildDeathContext(state, cause, lastJump) {
+      var runner = state && state.runner ? state.runner : null;
+      var cur = state && state.currentSpan ? state.currentSpan : null;
+      var upcoming = state && Array.isArray(state.upcomingSpans) ? state.upcomingSpans : [];
+      var next = upcoming.length > 0 ? upcoming[0] : null;
+      var foes = state && Array.isArray(state.nearestFoes) ? state.nearestFoes : [];
+      var foe = foes.length > 0 ? foes[0] : null;
+
+      var lavaEntry = null;
+      var summary = '';
+      var wx = runner && typeof runner.worldX === 'number' ? runner.worldX : 0;
+
+      if (cause === 'lava') {
+        var distShort = next && typeof next.x === 'number' ? round2(next.x - wx) : null;
+        var ranOffWithoutJump =
+          !lastJump ||
+          lastJump.reason === 'wake' ||
+          (cur !== null &&
+            typeof cur.index === 'number' &&
+            lastJump.spanIndex !== null &&
+            lastJump.spanIndex < cur.index);
+        lavaEntry = {
+          fromSpanIndex: cur ? cur.index : null,
+          toSpanIndex: next ? next.index : null,
+          gapPx: next ? next.gapFromPrevPx : null,
+          dyPx: next ? next.dyFromPrevPx : null,
+          distShortOfNextPierLeftEdgePx: distShort,
+          ranOffPierWithoutJumping: Boolean(ranOffWithoutJump),
+        };
+        if (ranOffWithoutJump && cur) {
+          summary =
+            'Fell into lava after running off Span ' +
+            cur.index +
+            ' (' +
+            cur.kind +
+            ', width=' +
+            cur.width +
+            'px) without initiating a gap jump before rightEdgeX=' +
+            cur.rightEdgeX +
+            ' (next gap=' +
+            (next ? next.gapFromPrevPx : '?') +
+            'px, dy=' +
+            (next ? next.dyFromPrevPx : 0) +
+            'px).';
+        } else {
+          summary =
+            'Fell into lava at worldX=' +
+            wx +
+            ' crossing Span ' +
+            (cur ? cur.index : '?') +
+            ' (' +
+            (cur ? cur.kind : '?') +
+            ') -> Span ' +
+            (next ? next.index : '?') +
+            ' (gap=' +
+            (next ? next.gapFromPrevPx : '?') +
+            'px, dy=' +
+            (next ? next.dyFromPrevPx : 0) +
+            'px): ' +
+            (distShort !== null && distShort >= 0
+              ? distShort + 'px short of'
+              : Math.abs(distShort || 0) + 'px past') +
+            ' Span ' +
+            (next ? next.index : '?') +
+            ' left edge (last jump reason=' +
+            (lastJump ? lastJump.reason : 'none') +
+            ', lead=' +
+            (lastJump && lastJump.distFromTakeoffRightEdgePx !== null
+              ? lastJump.distFromTakeoffRightEdgePx
+              : '?') +
+            'px, holdMs=' +
+            (lastJump && lastJump.holdMs !== null ? lastJump.holdMs : '?') +
+            ').';
+        }
+      } else if (foe) {
+        summary =
+          'Collided with ' +
+          foe.kind +
+          ' foe on Span ' +
+          (foe.spanIndex !== null && foe.spanIndex !== undefined ? foe.spanIndex : 'gap') +
+          ' at relX=' +
+          foe.relX +
+          'px, relY=' +
+          foe.relY +
+          'px (runner grounded=' +
+          (runner ? runner.grounded : false) +
+          ', y=' +
+          (runner ? runner.y : 0) +
+          ', vy=' +
+          (runner ? runner.vy : 0) +
+          ', foe vx=' +
+          foe.vx +
+          ').';
+      } else {
+        summary =
+          'Defeated (' +
+          String(cause || 'unknown') +
+          ') at worldX=' +
+          wx +
+          ', y=' +
+          (runner ? runner.y : 0) +
+          '.';
+      }
+
+      return {
+        diagnosticSummary: summary,
+        runner: runner
+          ? {
+              worldX: runner.worldX,
+              y: runner.y,
+              vx: runner.vx,
+              vy: runner.vy,
+              speed: runner.speed,
+              grounded: runner.grounded,
+              diving: runner.diving,
+              shielded: runner.shielded,
+              paceTier: typeof state.paceTier === 'number' ? state.paceTier : 0,
+            }
+          : null,
+        currentSpan: cur
+          ? {
+              index: cur.index,
+              kind: cur.kind,
+              widthPx: cur.width,
+              y: cur.y,
+              rightEdgeX: cur.rightEdgeX,
+              crumbleProgress: cur.crumbleProgress,
+              springRelX: cur.springRelX !== undefined ? cur.springRelX : null,
+            }
+          : null,
+        nextSpan: next
+          ? {
+              index: next.index,
+              kind: next.kind,
+              widthPx: next.width,
+              y: next.y,
+              leftEdgeX: next.x,
+              gapPx: next.gapFromPrevPx,
+              dyPx: next.dyFromPrevPx,
+            }
+          : null,
+        lastJump: lastJump,
+        lavaEntry: lavaEntry,
+        nearestFoe: foe
+          ? {
+              kind: foe.kind,
+              phase: foe.phase,
+              spanIndex: foe.spanIndex !== undefined ? foe.spanIndex : null,
+              relX: foe.relX,
+              relY: foe.relY,
+              vx: foe.vx,
+              vy: foe.vy,
+            }
+          : null,
+      };
+    }
+
+    var activeAbortFn = null;
+    var nowClock = function () {
+      return typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+    };
+    var nativeRaf =
+      typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame.bind(window)
+        : null;
+    var nativeCaf =
+      typeof window.cancelAnimationFrame === 'function'
+        ? window.cancelAnimationFrame.bind(window)
+        : null;
+    var nextRafHandle = 1;
+    var pendingRaf = new Map();
+    var bgWorker = null;
+    var bgWorkerFailed = false;
+    var bgRunning = false;
+    var bgFallbackTimer = 0;
+
+    function isHiddenPracticeActive() {
+      return (
+        activeAbortFn !== null &&
+        typeof document !== 'undefined' &&
+        document !== null &&
+        document.hidden === true
+      );
+    }
+
+    function pumpHiddenRaf() {
+      if (!isHiddenPracticeActive()) {
+        syncHiddenRafPump();
+        return;
+      }
+      if (pendingRaf.size === 0) return;
+      var entries = Array.from(pendingRaf.entries());
+      pendingRaf.clear();
+      var ts = nowClock();
+      for (var i = 0; i < entries.length; i++) {
+        var item = entries[i][1];
+        if (item.hasNative && nativeCaf) {
+          try {
+            nativeCaf(item.nativeId);
+          } catch (_) {}
+        }
+        try {
+          item.cb(ts);
+        } catch (err) {
+          setTimeout(
+            function (e) {
+              throw e;
+            },
+            0,
+            err
+          );
+        }
+      }
+    }
+
+    function syncHiddenRafPump() {
+      if (!nativeRaf) return;
+      if (isHiddenPracticeActive()) {
+        if (!bgRunning) {
+          bgRunning = true;
+          if (
+            !bgWorker &&
+            !bgWorkerFailed &&
+            typeof Worker === 'function' &&
+            typeof Blob === 'function' &&
+            typeof URL !== 'undefined' &&
+            typeof URL.createObjectURL === 'function'
+          ) {
+            try {
+              var blob = new Blob(
+                [
+                  "var t=0;self.onmessage=function(e){if(e.data==='start'){if(!t)t=setInterval(function(){self.postMessage(1);},16);}else if(e.data==='stop'){if(t){clearInterval(t);t=0;}}};",
+                ],
+                { type: 'text/javascript' }
+              );
+              var blobUrl = URL.createObjectURL(blob);
+              bgWorker = new Worker(blobUrl);
+              URL.revokeObjectURL(blobUrl);
+              bgWorker.onmessage = function () {
+                pumpHiddenRaf();
+              };
+              bgWorker.onerror = function () {
+                bgWorkerFailed = true;
+                try {
+                  bgWorker.terminate();
+                } catch (_) {}
+                bgWorker = null;
+                if (bgRunning && !bgFallbackTimer) {
+                  bgFallbackTimer = setInterval(pumpHiddenRaf, 16);
+                }
+              };
+            } catch (_) {
+              bgWorkerFailed = true;
+              bgWorker = null;
+            }
+          }
+          if (bgWorker) {
+            bgWorker.postMessage('start');
+          } else if (!bgFallbackTimer) {
+            bgFallbackTimer = setInterval(pumpHiddenRaf, 16);
+          }
+        }
+      } else {
+        if (bgRunning) {
+          bgRunning = false;
+          if (bgWorker) {
+            try {
+              bgWorker.postMessage('stop');
+            } catch (_) {}
+          }
+          if (bgFallbackTimer) {
+            clearInterval(bgFallbackTimer);
+            bgFallbackTimer = 0;
+          }
+        }
+        if (pendingRaf.size > 0) {
+          pendingRaf.forEach(function (entry, handle) {
+            if (!entry.hasNative) {
+              entry.hasNative = true;
+              entry.nativeId = nativeRaf(function (ts) {
+                if (!pendingRaf.has(handle)) return;
+                pendingRaf.delete(handle);
+                entry.cb(ts);
+              });
+            }
+          });
+        }
+      }
+    }
+
+    if (nativeRaf) {
+      window.requestAnimationFrame = function (cb) {
+        if (typeof cb !== 'function') return 0;
+        var handle = nextRafHandle++;
+        if (isHiddenPracticeActive()) {
+          pendingRaf.set(handle, { cb: cb, nativeId: 0, hasNative: false });
+          syncHiddenRafPump();
+          return handle;
+        }
+        var entry = { cb: cb, nativeId: 0, hasNative: true };
+        pendingRaf.set(handle, entry);
+        entry.nativeId = nativeRaf(function (ts) {
+          if (!pendingRaf.has(handle)) return;
+          pendingRaf.delete(handle);
+          cb(ts);
+        });
+        return handle;
+      };
+      window.cancelAnimationFrame = function (handle) {
+        var entry = pendingRaf.get(handle);
+        if (entry) {
+          pendingRaf.delete(handle);
+          if (entry.hasNative && nativeCaf) {
+            try {
+              nativeCaf(entry.nativeId);
+            } catch (_) {}
+          }
+          return;
+        }
+        if (nativeCaf) {
+          try {
+            nativeCaf(handle);
+          } catch (_) {}
+        }
+      };
+      if (
+        typeof document !== 'undefined' &&
+        document !== null &&
+        typeof document.addEventListener === 'function'
+      ) {
+        document.addEventListener('visibilitychange', syncHiddenRafPump);
+      }
+    }
+
+    var rafRequest =
+      typeof window.requestAnimationFrame === 'function'
+        ? function (cb) {
+            return window.requestAnimationFrame(cb);
+          }
+        : function (cb) {
+            return setTimeout(function () {
+              cb(nowClock());
+            }, 16);
+          };
+    var rafCancel =
+      typeof window.cancelAnimationFrame === 'function'
+        ? function (id) {
+            window.cancelAnimationFrame(id);
+          }
+        : function (id) {
+            clearTimeout(id);
+          };
+
+    function runSingleEpisode(probeFn, ctrl, episodeIndex, episodeSeed, keepBest, policy, until) {
+      return new Promise(function (resolve, reject) {
+        var rafId = 0;
+        var finished = false;
+
+        function cleanup() {
+          finished = true;
+          if (rafId) rafCancel(rafId);
+          if (activeAbortFn === onAbort) activeAbortFn = null;
+          syncHiddenRafPump();
+        }
+
+        function onAbort() {
+          cleanup();
+          if (typeof ctrl.releaseJump === 'function') ctrl.releaseJump();
+          reject(makePracticeError('PRACTICE_ABORTED', 'Policy execution aborted.'));
+        }
+        activeAbortFn = onAbort;
+        syncHiddenRafPump();
+
+        if (typeof ctrl.reset === 'function') {
+          ctrl.reset({ seed: episodeSeed, keepBest: keepBest });
+        }
+        var initSnap;
+        try {
+          initSnap = probeFn();
+        } catch (err) {
+          cleanup();
+          reject(err);
+          return;
+        }
+        var startDefeats =
+          initSnap && typeof initSnap.defeats === 'number' ? initSnap.defeats : 0;
+        var wallStartMs = nowClock();
+        var lastFrameMs = null;
+        var frames = 0;
+        var cooldownSec = 0;
+        var woke = false;
+        var wasSpringLaunching = false;
+        var lastJump = null;
+        var lastActiveState = null;
+        var recentDecisions = [];
+
+        function pushDecision(entry) {
+          recentDecisions.push(entry);
+          if (recentDecisions.length > 6) recentDecisions.shift();
+        }
+
+        function stepFrame(nowMs) {
+          if (finished) return;
+          var dtSec =
+            lastFrameMs === null
+              ? 1 / 60
+              : clampNum((nowMs - lastFrameMs) / 1000, 0.001, 0.05);
+          lastFrameMs = nowMs;
+          frames += 1;
+          cooldownSec = Math.max(0, cooldownSec - dtSec);
+
+          var state;
+          try {
+            state = probeFn();
+          } catch (err) {
+            cleanup();
+            reject(err);
+            return;
+          }
+
+          var curDefeats = state && typeof state.defeats === 'number' ? state.defeats : 0;
+          if (state.phase === 'defeat' || curDefeats > startDefeats) {
+            var defeatSnap =
+              state.phase === 'defeat'
+                ? state
+                : (state &&
+                    state.lastDefeatState &&
+                    typeof state.lastDefeatState === 'object' &&
+                    state.lastDefeatState.runner
+                    ? state.lastDefeatState
+                    : lastActiveState || state);
+            var cause =
+              (defeatSnap && defeatSnap.lastDefeat) ||
+              (state && state.lastDefeat) ||
+              'lava';
+            var survivedAtDeath =
+              typeof defeatSnap.survivedSec === 'number'
+                ? round3(defeatSnap.survivedSec)
+                : typeof state.lastRunSurvivedSec === 'number'
+                  ? round3(state.lastRunSurvivedSec)
+                  : round3(state.survivedSec || 0);
+            var spansAtDeath =
+              typeof defeatSnap.spansCleared === 'number'
+                ? defeatSnap.spansCleared
+                : state.spansCleared || 0;
+            var bestAtDeath = Math.max(
+              typeof defeatSnap.bestSpans === 'number' ? defeatSnap.bestSpans : 0,
+              typeof state.bestSpans === 'number' ? state.bestSpans : 0,
+              spansAtDeath
+            );
+            var deathContext = buildDeathContext(defeatSnap, cause, lastJump);
+            cleanup();
+            resolve({
+              episodeIndex: episodeIndex,
+              seed: episodeSeed,
+              survivedSec: survivedAtDeath,
+              wallDurationMs: Math.round(nowMs - wallStartMs),
+              frames: frames,
+              spansCleared: spansAtDeath,
+              bestSpans: bestAtDeath,
+              outcome: 'defeat',
+              defeatCause: String(cause),
+              deathContext: deathContext,
+              recentDecisions: recentDecisions.slice(),
+            });
+            return;
+          }
+
+          if (state.phase === 'active') {
+            lastActiveState = state;
+          }
+
+          var curSurvived = typeof state.survivedSec === 'number' ? state.survivedSec : 0;
+          var curSpans = typeof state.spansCleared === 'number' ? state.spansCleared : 0;
+          var curBest = Math.max(typeof state.bestSpans === 'number' ? state.bestSpans : 0, curSpans);
+          var metSurvival = until.survivedSec === undefined || curSurvived >= until.survivedSec;
+          var metSpans = until.spansCleared === undefined || curSpans >= until.spansCleared;
+          if (
+            state.phase === 'active' &&
+            (until.survivedSec !== undefined || until.spansCleared !== undefined) &&
+            metSurvival &&
+            metSpans
+          ) {
+            cleanup();
+            if (typeof ctrl.releaseJump === 'function') ctrl.releaseJump();
+            if (typeof ctrl.reset === 'function') {
+              ctrl.reset({ seed: episodeSeed, keepBest: true });
+            }
+            resolve({
+              episodeIndex: episodeIndex,
+              seed: episodeSeed,
+              survivedSec: round3(curSurvived),
+              wallDurationMs: Math.round(nowMs - wallStartMs),
+              frames: frames,
+              spansCleared: curSpans,
+              bestSpans: curBest,
+              outcome: 'target_reached',
+              defeatCause: null,
+              deathContext: null,
+              recentDecisions: recentDecisions.slice(),
+            });
+            return;
+          }
+
+          if (nowMs - wallStartMs >= until.maxWallMs) {
+            cleanup();
+            if (typeof ctrl.releaseJump === 'function') ctrl.releaseJump();
+            if (typeof ctrl.reset === 'function') {
+              ctrl.reset({ seed: episodeSeed, keepBest: true });
+            }
+            resolve({
+              episodeIndex: episodeIndex,
+              seed: episodeSeed,
+              survivedSec: round3(curSurvived),
+              wallDurationMs: Math.round(nowMs - wallStartMs),
+              frames: frames,
+              spansCleared: curSpans,
+              bestSpans: curBest,
+              outcome: 'limit_reached',
+              defeatCause: null,
+              deathContext: null,
+              recentDecisions: recentDecisions.slice(),
+            });
+            return;
+          }
+
+          var runner = state.runner || {};
+          var cur = state.currentSpan || null;
+          var upcoming = Array.isArray(state.upcomingSpans) ? state.upcomingSpans : [];
+          var next = upcoming.length > 0 ? upcoming[0] : null;
+          var foes = Array.isArray(state.nearestFoes) ? state.nearestFoes : [];
+
+          if (state.phase === 'idle') {
+            if (!woke && cooldownSec <= 0 && typeof ctrl.jump === 'function') {
+              woke = true;
+              cooldownSec = 0.18;
+              lastJump = {
+                atSec: 0,
+                reason: 'wake',
+                spanIndex: cur ? cur.index : 0,
+                spanKind: cur ? cur.kind : 'start',
+                distFromTakeoffRightEdgePx: cur ? cur.distToRightEdgePx : null,
+                holdMs: 90,
+                speedPxPerSec: 0,
+              };
+              pushDecision({
+                atSec: 0,
+                action: 'wake_jump',
+                spanIndex: cur ? cur.index : 0,
+                spanKind: cur ? cur.kind : 'start',
+                runnerWorldX: runner.worldX || 0,
+                runnerY: runner.y || 0,
+                distToRightEdgePx: cur ? cur.distToRightEdgePx : null,
+                nextGapPx: next ? next.gapFromPrevPx : null,
+                nextDyPx: next ? next.dyFromPrevPx : null,
+                holdMs: 90,
+                note: 'Woke runner from idle state',
+              });
+              ctrl.jump({ holdMs: 90 });
+            }
+          } else if (state.phase === 'active') {
+            if (runner.grounded) {
+              wasSpringLaunching = false;
+            } else if (!wasSpringLaunching && typeof runner.vy === 'number' && runner.vy > 580) {
+              wasSpringLaunching = true;
+              lastJump = {
+                atSec: round3(curSurvived),
+                reason: 'spring_pad',
+                spanIndex: cur ? cur.index : null,
+                spanKind: cur ? cur.kind : 'spring',
+                distFromTakeoffRightEdgePx: cur ? cur.distToRightEdgePx : null,
+                holdMs: null,
+                speedPxPerSec: runner.speed || 0,
+              };
+              pushDecision({
+                atSec: round3(curSurvived),
+                action: 'spring_launch',
+                spanIndex: cur ? cur.index : null,
+                spanKind: cur ? cur.kind : 'spring',
+                runnerWorldX: runner.worldX || 0,
+                runnerY: runner.y || 0,
+                distToRightEdgePx: cur ? cur.distToRightEdgePx : null,
+                nextGapPx: next ? next.gapFromPrevPx : null,
+                nextDyPx: next ? next.dyFromPrevPx : null,
+                note: 'Launched from spring pad (vy=' + runner.vy + ')',
+              });
+            }
+
+            if (runner.grounded && cooldownSec <= 0 && cur && typeof ctrl.jump === 'function') {
+              var distToEdge = cur.distToRightEdgePx;
+              var holdForSpring =
+                policy.springMode !== 'ignore' &&
+                cur.kind === 'spring' &&
+                cur.springRelX !== null &&
+                cur.springRelX !== undefined &&
+                cur.springRelX > -12;
+
+              if (!holdForSpring) {
+                var gap = next ? next.gapFromPrevPx : 64;
+                var dy = next ? next.dyFromPrevPx : 0;
+                var leadPx =
+                  policy.gapJumpLeadPx +
+                  ((runner.speed || 0) * policy.leadSpeedScaleMs) / 1000 +
+                  (cur.kind === 'crumble' ? policy.crumbleExtraLeadPx : 0) +
+                  (dy > 12 ? 6 : 0);
+
+                if (distToEdge <= leadPx) {
+                  var holdMs = Math.round(
+                    clampNum(
+                      policy.jumpHoldBaseMs +
+                        Math.max(0, gap - 55) * policy.jumpHoldPerGapMs +
+                        Math.max(0, dy) * policy.jumpHoldPerClimbMs,
+                      40,
+                      380
+                    )
+                  );
+                  cooldownSec = 0.18;
+                  lastJump = {
+                    atSec: round3(curSurvived),
+                    reason: 'gap',
+                    spanIndex: cur.index,
+                    spanKind: cur.kind,
+                    distFromTakeoffRightEdgePx: distToEdge,
+                    holdMs: holdMs,
+                    speedPxPerSec: runner.speed || 0,
+                  };
+                  pushDecision({
+                    atSec: round3(curSurvived),
+                    action: 'gap_jump',
+                    spanIndex: cur.index,
+                    spanKind: cur.kind,
+                    runnerWorldX: runner.worldX || 0,
+                    runnerY: runner.y || 0,
+                    distToRightEdgePx: distToEdge,
+                    nextGapPx: gap,
+                    nextDyPx: dy,
+                    holdMs: holdMs,
+                    note:
+                      'Jumped at lead=' +
+                      distToEdge +
+                      'px (threshold=' +
+                      round2(leadPx) +
+                      'px) for gap=' +
+                      gap +
+                      'px, dy=' +
+                      dy +
+                      'px',
+                  });
+                  ctrl.jump({ holdMs: holdMs });
+                } else if (policy.walkerJumpDistPx > 0) {
+                  var overheadCeiling =
+                    cur.overhead !== null &&
+                    cur.overhead !== undefined &&
+                    cur.overhead.relX >= -18 &&
+                    cur.overhead.relX <= 38;
+                  var walker = null;
+                  for (var fi = 0; fi < foes.length; fi++) {
+                    var cand = foes[fi];
+                    if (
+                      cand &&
+                      cand.phase === 'active' &&
+                      cand.kind === 'walker' &&
+                      cand.spanIndex === cur.index &&
+                      cand.relX > 12 &&
+                      cand.relX <= policy.walkerJumpDistPx
+                    ) {
+                      walker = cand;
+                      break;
+                    }
+                  }
+                  if (walker && (!overheadCeiling || walker.relX <= 34)) {
+                    var wHoldMs = Math.round(clampNum(policy.walkerHoldMs, 50, 340));
+                    cooldownSec = 0.18;
+                    lastJump = {
+                      atSec: round3(curSurvived),
+                      reason: 'walker',
+                      spanIndex: cur.index,
+                      spanKind: cur.kind,
+                      distFromTakeoffRightEdgePx: distToEdge,
+                      holdMs: wHoldMs,
+                      speedPxPerSec: runner.speed || 0,
+                    };
+                    pushDecision({
+                      atSec: round3(curSurvived),
+                      action: 'walker_jump',
+                      spanIndex: cur.index,
+                      spanKind: cur.kind,
+                      runnerWorldX: runner.worldX || 0,
+                      runnerY: runner.y || 0,
+                      distToRightEdgePx: distToEdge,
+                      nextGapPx: gap,
+                      nextDyPx: dy,
+                      holdMs: wHoldMs,
+                      note: 'Jumped for walker at relX=' + walker.relX + 'px',
+                    });
+                    ctrl.jump({ holdMs: wHoldMs });
+                  }
+                }
+              }
+            }
+
+            if (
+              !runner.grounded &&
+              !runner.diving &&
+              typeof runner.vy === 'number' &&
+              runner.vy < 140 &&
+              typeof ctrl.dive === 'function'
+            ) {
+              var candidates = cur ? [cur].concat(upcoming) : upcoming;
+              var springTarget = null;
+              if (policy.springMode === 'dive_pad' && runner.vy < 65) {
+                for (var si = 0; si < candidates.length; si++) {
+                  var sp = candidates[si];
+                  if (
+                    sp &&
+                    sp.kind === 'spring' &&
+                    sp.crumbleState !== 'broken' &&
+                    sp.springRelX !== null &&
+                    sp.springRelX !== undefined &&
+                    Math.abs(sp.springRelX) <= 22 &&
+                    runner.y > sp.y + 12 &&
+                    runner.y < sp.y + 108
+                  ) {
+                    springTarget = sp;
+                    break;
+                  }
+                }
+              }
+
+              if (springTarget) {
+                pushDecision({
+                  atSec: round3(curSurvived),
+                  action: 'spring_dive',
+                  spanIndex: springTarget.index,
+                  spanKind: springTarget.kind,
+                  runnerWorldX: runner.worldX || 0,
+                  runnerY: runner.y || 0,
+                  distToRightEdgePx: springTarget.distToRightEdgePx,
+                  nextGapPx: next ? next.gapFromPrevPx : null,
+                  nextDyPx: next ? next.dyFromPrevPx : null,
+                  note:
+                    'Dived onto Span ' +
+                    springTarget.index +
+                    ' spring pad (springRelX=' +
+                    springTarget.springRelX +
+                    'px)',
+                });
+                ctrl.dive();
+              } else if (policy.overshootDiveMarginPx > 0 && cur && next) {
+                var maxUnderX =
+                  cur.kind === 'spring' && cur.springX !== null && cur.springX !== undefined
+                    ? cur.springX + 10
+                    : cur.rightEdgeX - 20;
+                if (
+                  cur.crumbleState !== 'broken' &&
+                  runner.worldX >= cur.x + 10 &&
+                  runner.worldX <= maxUnderX &&
+                  runner.y > cur.y + 10
+                ) {
+                  var gDown = 2000;
+                  var dh = Math.max(1, runner.y - cur.y);
+                  var tLand =
+                    (runner.vy + Math.sqrt(runner.vy * runner.vy + 2 * gDown * dh)) / gDown;
+                  var predLandX = runner.worldX + (runner.vx || 0) * tLand;
+                  var safeRightX =
+                    cur.kind === 'spring' && cur.springX !== null && cur.springX !== undefined
+                      ? cur.springX + 8
+                      : cur.rightEdgeX - policy.overshootDiveMarginPx;
+                  if (predLandX > safeRightX && predLandX < next.x + 16) {
+                    pushDecision({
+                      atSec: round3(curSurvived),
+                      action: 'overshoot_dive',
+                      spanIndex: cur.index,
+                      spanKind: cur.kind,
+                      runnerWorldX: runner.worldX || 0,
+                      runnerY: runner.y || 0,
+                      distToRightEdgePx: cur.distToRightEdgePx,
+                      nextGapPx: next.gapFromPrevPx,
+                      nextDyPx: next.dyFromPrevPx,
+                      note:
+                        'Dived to stick Span ' +
+                        cur.index +
+                        ' (predicted landX=' +
+                        round2(predLandX) +
+                        ' > safeRightX=' +
+                        round2(safeRightX) +
+                        ')',
+                    });
+                    ctrl.dive();
+                  }
+                }
+              }
+            }
+          }
+
+          rafId = rafRequest(stepFrame);
+        }
+
+        rafId = rafRequest(stepFrame);
+      });
+    }
+
+    var studioPractice = {
+      probes: drv.probes,
+      controllers: drv.controllers,
+      schemas: drv.schemas,
+      sense: function (requestedProbe) {
+        var name = resolveProbeName(requestedProbe);
+        return drv.probes[name]();
+      },
+      runPolicy: function (req) {
+        var opts = req && typeof req === 'object' ? req : {};
+        return Promise.resolve().then(function () {
+          if (activeAbortFn) {
+            activeAbortFn();
+            activeAbortFn = null;
+          }
+          var probeName = resolveProbeName(opts.probe);
+          var ctrl = drv.controllers[probeName];
+          if (!ctrl || typeof ctrl !== 'object') {
+            throw makePracticeError(
+              'NO_PRACTICE_CONTROLLER',
+              'Practice controller "' + probeName + '" is not registered on window.__driver.controllers.'
+            );
+          }
+          var schemaObj = drv.schemas[probeName] || null;
+          var appliedPolicy = parseDeclarativePolicy(opts.policy, schemaObj);
+          var episodeCount = Math.round(clampNum(typeof opts.episodes === 'number' ? opts.episodes : 1, 1, 5));
+          var initialState = drv.probes[probeName]();
+          var defaultSeed =
+            initialState && typeof initialState.seed === 'number' && Number.isFinite(initialState.seed)
+              ? Math.trunc(initialState.seed)
+              : 0;
+          var episodeSeed =
+            typeof opts.seed === 'number' && Number.isFinite(opts.seed)
+              ? Math.trunc(opts.seed)
+              : defaultSeed;
+          var untilRaw = opts.until && typeof opts.until === 'object' ? opts.until : {};
+          var hasSpansTarget =
+            typeof untilRaw.spansCleared === 'number' && Number.isFinite(untilRaw.spansCleared);
+          var hasSurvivalTarget =
+            typeof untilRaw.survivedSec === 'number' && Number.isFinite(untilRaw.survivedSec);
+          var targetSurvivedSec = hasSurvivalTarget
+            ? clampNum(untilRaw.survivedSec, 0.5, 600)
+            : hasSpansTarget
+              ? undefined
+              : 30;
+          var targetSpans = hasSpansTarget
+            ? Math.max(1, Math.round(untilRaw.spansCleared))
+            : undefined;
+          var defaultMaxWall = Math.max(
+            15000,
+            Math.round(((targetSurvivedSec !== undefined ? targetSurvivedSec : 35) + 20) * 1000)
+          );
+          var maxWallMs = clampNum(
+            typeof untilRaw.maxWallMs === 'number' && Number.isFinite(untilRaw.maxWallMs)
+              ? untilRaw.maxWallMs
+              : defaultMaxWall,
+            1000,
+            620000
+          );
+          var keepBestInitial = opts.keepBest !== false;
+          var reports = [];
+
+          function nextEp(idx) {
+            if (idx >= episodeCount) {
+              var bestSurvivedSec = 0;
+              var bestSpansCleared = 0;
+              var targetMet = false;
+              for (var r = 0; r < reports.length; r++) {
+                if (reports[r].survivedSec > bestSurvivedSec) bestSurvivedSec = reports[r].survivedSec;
+                if (reports[r].spansCleared > bestSpansCleared) bestSpansCleared = reports[r].spansCleared;
+                if (reports[r].outcome === 'target_reached') targetMet = true;
+              }
+              return {
+                ok: true,
+                probe: probeName,
+                seed: episodeSeed,
+                appliedPolicy: appliedPolicy,
+                targetMet: targetMet,
+                bestSurvivedSec: bestSurvivedSec,
+                bestSpansCleared: bestSpansCleared,
+                episodes: reports,
+              };
+            }
+            return runSingleEpisode(
+              drv.probes[probeName],
+              ctrl,
+              idx,
+              episodeSeed,
+              idx === 0 ? keepBestInitial : true,
+              appliedPolicy,
+              {
+                survivedSec: targetSurvivedSec,
+                spansCleared: targetSpans,
+                maxWallMs: maxWallMs,
+              }
+            ).then(function (report) {
+              reports.push(report);
+              if (report.outcome === 'target_reached') {
+                return nextEp(episodeCount);
+              }
+              return nextEp(idx + 1);
+            });
+          }
+
+          return nextEp(0);
+        });
+      },
+      abort: function () {
+        if (activeAbortFn) {
+          activeAbortFn();
+          activeAbortFn = null;
+        }
+      },
+    };
+
+    window.__studioPractice = studioPractice;
+
+    window.addEventListener('message', function (ev) {
+      var data = ev && ev.data;
+      if (!data || data.channel !== 'mdmedia.prototype-practice-rpc' || !data.requestId) return;
+      var requestId = String(data.requestId);
+      var method = String(data.method || '');
+      var params = data.params && typeof data.params === 'object' ? data.params : {};
+      var targetWin =
+        ev && ev.source && typeof ev.source.postMessage === 'function'
+          ? ev.source
+          : window.parent && window.parent !== window
+            ? window.parent
+            : window;
+
+      function replyOk(payload) {
+        try {
+          targetWin.postMessage(
+            {
+              channel: 'mdmedia.prototype-practice-rpc-result',
+              requestId: requestId,
+              ok: true,
+              data: payload,
+            },
+            '*'
+          );
+        } catch (_) {}
+      }
+
+      function replyErr(err) {
+        var code = err && typeof err.code === 'string' ? err.code : 'PRACTICE_RPC_ERROR';
+        var message = err && err.message ? String(err.message) : String(err || 'Practice RPC failed');
+        try {
+          targetWin.postMessage(
+            {
+              channel: 'mdmedia.prototype-practice-rpc-result',
+              requestId: requestId,
+              ok: false,
+              error: { code: code, message: message },
+            },
+            '*'
+          );
+        } catch (_) {}
+      }
+
+      if (method === 'sense') {
+        try {
+          var resolvedName = resolveProbeName(params.probe);
+          var rawState = drv.probes[resolvedName]();
+          var cleanState = rawState;
+          if (rawState && typeof rawState === 'object' && 'lastDefeatState' in rawState) {
+            cleanState = {};
+            var skeys = Object.keys(rawState);
+            for (var si = 0; si < skeys.length; si++) {
+              if (skeys[si] !== 'lastDefeatState') cleanState[skeys[si]] = rawState[skeys[si]];
+            }
+          }
+          replyOk({
+            probe: resolvedName,
+            availableProbes: listProbeNames(),
+            state: cleanState,
+            schema: drv.schemas[resolvedName] || null,
+          });
+        } catch (err) {
+          replyErr(err);
+        }
+        return;
+      }
+
+      if (method === 'run_policy') {
+        studioPractice.runPolicy(params).then(replyOk, replyErr);
+        return;
+      }
+
+      if (method === 'abort') {
+        try {
+          studioPractice.abort();
+          replyOk({ aborted: true });
+        } catch (err) {
+          replyErr(err);
+        }
+        return;
+      }
+
+      replyErr(makePracticeError('UNKNOWN_PRACTICE_METHOD', 'Unsupported practice RPC method: ' + method));
+    });
+  }
+})();`;
+
+export function buildStudioPreviewClientScript(): string {
+  return buildContainerPreviewClientScript(STUDIO_PREVIEW_EXTRA_CLIENT_SCRIPT);
+}

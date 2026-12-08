@@ -14,6 +14,7 @@ export interface ChatReferencePopoverProps {
   loading: boolean;
   kindFilter: ChatReferenceKind | null;
   selectedIndex: number;
+  side?: "top" | "bottom";
   onHoverIndex: (index: number) => void;
   onSelect: (reference: ChatEntityReference) => void;
 }
@@ -37,6 +38,8 @@ const REDUNDANT_META_BADGES = new Set([
   "character",
   "prop",
   "playlist",
+  "proto",
+  "prototype",
 ]);
 
 function formatRowMeta(item: ChatEntityReference): string {
@@ -84,6 +87,8 @@ function emptyLabelForKind(kind: ChatReferenceKind | null): string {
       return "No matching documents.";
     case "playlist":
       return "No matching playlists.";
+    case "prototype":
+      return "No matching prototypes.";
     case "sfx":
       return "No matching sound effects.";
     case "analysis":
@@ -98,6 +103,7 @@ export function ChatReferencePopover({
   loading,
   kindFilter,
   selectedIndex,
+  side = "top",
   onHoverIndex,
   onSelect,
 }: ChatReferencePopoverProps): JSX.Element | null {
@@ -118,7 +124,12 @@ export function ChatReferencePopover({
   }
 
   return (
-    <div className="pointer-events-none absolute inset-x-0 bottom-full z-30 px-3 py-2">
+    <div
+      className={cn(
+        "pointer-events-none absolute inset-x-0 z-30 px-3 py-2",
+        side === "bottom" ? "top-full" : "bottom-full",
+      )}
+    >
       <div
         ref={listRef}
         role="listbox"
