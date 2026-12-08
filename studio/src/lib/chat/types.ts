@@ -160,6 +160,107 @@ export function formatChatSelectorLabel(
   return `${base} · ${effortOpt?.label ?? effectiveEffort}`;
 }
 
+/**
+ * Studio Chat's "Auto" choice: the server picks a model for each user message.
+ *
+ * `auto` is deliberately not a member of {@link CHAT_MODELS}. That list is
+ * shared with the Prototypes model picker and its values are sent to the model
+ * API as-is, so it must only ever contain real model names.
+ */
+export const AUTO_CHAT_MODEL = 'auto' as const;
+
+/** What a person can pick in Studio Chat: a real model, or automatic routing. */
+export type ChatModelSelection = ChatModelName | typeof AUTO_CHAT_MODEL;
+
+export const CHAT_MODEL_SELECTIONS: readonly ChatModelSelection[] = [
+  AUTO_CHAT_MODEL,
+  ...CHAT_MODELS,
+];
+
+export const AUTO_CHAT_MODEL_OPTION: {
+  value: typeof AUTO_CHAT_MODEL;
+  label: string;
+  shortLabel: string;
+  hint: string;
+} = {
+  value: AUTO_CHAT_MODEL,
+  label: 'Auto',
+  shortLabel: 'Auto',
+  hint: 'Picks a model for each message',
+};
+
+export function isChatModelSelection(value: unknown): value is ChatModelSelection {
+  return value === AUTO_CHAT_MODEL || isChatModelName(value);
+}
+
+/**
+ * Composer label for a selection. With Auto the model is not known until the
+ * message is sent, so the effort is shown as chosen; the server clamps it to
+ * whichever model routing picks.
+ */
+export function formatChatSelectionLabel(
+  selection: ChatModelSelection,
+  effort: ChatEffortLevel,
+): string {
+  if (selection !== AUTO_CHAT_MODEL) return formatChatSelectorLabel(selection, effort);
+  if (effort === 'auto') return AUTO_CHAT_MODEL_OPTION.shortLabel;
+  const effortOpt = CHAT_EFFORT_OPTIONS.find((e) => e.value === effort);
+  return `${AUTO_CHAT_MODEL_OPTION.shortLabel} · ${effortOpt?.label ?? effort}`;
+}
+
+/** How much reasoning the router judged a message to need. */
+export type ChatRoutingTier = 'light' | 'ordinary' | 'complex';
+
+/** Why routing gave up and the default model was used instead. */
+export type ChatRoutingFallbackReason = 'timeout' | 'error' | 'blocked' | 'low_confidence';
+
+/** The router's two answers about one user message. */
+export interface ChatRoutingAnswers {
+  /** Expected reasoning level from 0 (light) to 2 (complex), and the top level's probability. */
+  reasoning: { score: number; confidence: number };
+  /** Probability that the message needs Studio tools, and the winning side's probability. */
+  needsTools: { probability: number; confidence: number };
+}
+
+/** Stored on an assistant message whose model was chosen by Auto. */
+export interface ChatRoutingRecord {
+  mode: typeof AUTO_CHAT_MODEL;
+  /** The tier the answers mapped to, or `null` when routing fell back. */
+  tier: ChatRoutingTier | null;
+  /** Whether routing treated the message as needing Studio tools; `null` when it fell back. */
+  toolsNeeded: boolean | null;
+  /** The router's answers, or `null` when none were returned. */
+  answers: ChatRoutingAnswers | null;
+  /** Set when the default model was used instead of a routed one. */
+  fallbackReason: ChatRoutingFallbackReason | null;
+  /** Time spent on the routing call, in milliseconds. */
+  latencyMs: number;
+}
+
+const ROUTING_FALLBACK_TEXT: Record<ChatRoutingFallbackReason, string> = {
+  timeout: 'routing took too long',
+  error: 'routing was unavailable',
+  blocked: 'routing declined this message',
+  low_confidence: 'routing was unsure',
+};
+
+/** Short label shown under an auto-routed reply, e.g. `Auto · gemini-4-neon`. */
+export function formatChatRoutingLabel(
+  message: Pick<StoredChatMessage, 'model' | 'routing'>,
+): string | null {
+  if (message.routing?.mode !== AUTO_CHAT_MODEL) return null;
+  return `${AUTO_CHAT_MODEL_OPTION.label} · ${message.model ?? 'default model'}`;
+}
+
+/** One-sentence explanation of a routing record, used as the label's tooltip. */
+export function formatChatRoutingDetail(routing: ChatRoutingRecord): string {
+  if (routing.fallbackReason) {
+    return `Used the default model because ${ROUTING_FALLBACK_TEXT[routing.fallbackReason]}.`;
+  }
+  const tools = routing.toolsNeeded ? 'needs Studio tools' : 'no Studio tools needed';
+  return `Rated ${routing.tier ?? 'ordinary'} reasoning; ${tools}.`;
+}
+
 export type ChatMediaType = 'narration' | 'video' | 'image' | 'music' | 'sfx' | 'analysis';
 
 export const CHAT_REFERENCE_KINDS = [
@@ -540,6 +641,8 @@ export interface StoredChatMessage {
   interactionId?: string | null;
   model?: ChatModelName | null;
   effort?: ChatEffortLevel | null;
+  /** Present only when Auto chose `model` for this reply. */
+  routing?: ChatRoutingRecord | null;
   createdAt: number;
 }
 

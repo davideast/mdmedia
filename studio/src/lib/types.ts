@@ -83,15 +83,20 @@ export type TTSModelName = (typeof TTS_MODELS)[number];
 export const DEFAULT_TTS_MODEL: TTSModelName = "gemini-3.8-flash-tts";
 
 export {
+  AUTO_CHAT_MODEL,
+  AUTO_CHAT_MODEL_OPTION,
   CHAT_MODELS,
   CHAT_MODEL_OPTIONS,
+  CHAT_MODEL_SELECTIONS,
   DEFAULT_CHAT_MODEL,
   CHAT_EFFORT_LEVELS,
   CHAT_EFFORT_OPTIONS,
   DEFAULT_CHAT_EFFORT,
   isChatModelName,
+  isChatModelSelection,
   isChatEffortLevel,
   type ChatModelName,
+  type ChatModelSelection,
   type ChatEffortLevel,
 } from "./chat/types";
 import {
@@ -99,6 +104,7 @@ import {
   DEFAULT_CHAT_MODEL,
   type ChatEffortLevel,
   type ChatModelName,
+  type ChatModelSelection,
 } from "./chat/types";
 
 /** Who can read a narration. */
@@ -316,8 +322,16 @@ export interface UserSettings {
   pinnedVoiceRefs?: VoiceRef[];
   /** Gemini TTS model used for new narrations with a Gemini reader. */
   defaultGeminiModel: TTSModelName;
-  /** Default Gemini model for Studio Contextual Chat. */
+  /**
+   * The last real model picked for chat. Prototypes read this as their default,
+   * so it is always a model name and never `auto`.
+   */
   chatModel: ChatModelName;
+  /**
+   * What Studio Chat's model picker is set to: a model, or `auto` to route each
+   * message. Only Studio Chat reads this.
+   */
+  chatModelSelection: ChatModelSelection;
   /** Default reasoning effort (`thinking_level`) for Studio Contextual Chat. */
   chatEffort: ChatEffortLevel;
   defaultPromptStyle: string;
@@ -347,6 +361,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   pinnedVoiceRefs: [],
   defaultGeminiModel: DEFAULT_TTS_MODEL,
   chatModel: DEFAULT_CHAT_MODEL,
+  chatModelSelection: DEFAULT_CHAT_MODEL,
   chatEffort: DEFAULT_CHAT_EFFORT,
   defaultPromptStyle: "Warm, unhurried narration.",
   rewriteForNarration: true,

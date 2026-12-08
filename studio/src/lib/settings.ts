@@ -14,6 +14,7 @@ import {
   HIGHLIGHT_COLORS,
   isChatEffortLevel,
   isChatModelName,
+  isChatModelSelection,
   isVoiceRef,
   readDefaultVoiceRef,
   TTS_MODELS,
@@ -36,6 +37,7 @@ export function readSettings(value: unknown): UserSettings {
   const validHighlight = HIGHLIGHT_COLORS.some((c) => c.id === raw.highlightColor)
     ? (raw.highlightColor as HighlightColorId)
     : DEFAULT_SETTINGS.highlightColor;
+  const chatModel = isChatModelName(raw.chatModel) ? raw.chatModel : DEFAULT_SETTINGS.chatModel;
   return {
     retention: readRetentionSettings(raw.retention),
     imageDefaults: readImageDefaults(raw.imageDefaults),
@@ -50,9 +52,11 @@ export function readSettings(value: unknown): UserSettings {
     defaultGeminiModel: preferredGeminiModel && TTS_MODELS.includes(preferredGeminiModel)
       ? preferredGeminiModel
       : DEFAULT_SETTINGS.defaultGeminiModel,
-    chatModel: isChatModelName(raw.chatModel)
-      ? raw.chatModel
-      : DEFAULT_SETTINGS.chatModel,
+    chatModel,
+    // Profiles saved before Auto existed have no selection; they keep their model.
+    chatModelSelection: isChatModelSelection(raw.chatModelSelection)
+      ? raw.chatModelSelection
+      : chatModel,
     chatEffort: isChatEffortLevel(raw.chatEffort)
       ? raw.chatEffort
       : DEFAULT_SETTINGS.chatEffort,
