@@ -120,4 +120,21 @@ describe('Prototype RPC scope, storage port, and caller routes', () => {
     }
     expect(result.stdout.toString()).toContain('PASS:');
   });
+
+  it('enforces session-only auth, single-winner claim race, disconnect, and oversized result handling on session/claim/result routes', () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        'run',
+        '--tsconfig-override',
+        './studio/tsconfig.json',
+        'test/studio/fixtures/prototype-rpc-tab-routes-fixture.ts',
+      ],
+      { cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe' },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr.toString() || result.stdout.toString());
+    }
+    expect(result.stdout.toString()).toContain('PASS:');
+  });
 });
