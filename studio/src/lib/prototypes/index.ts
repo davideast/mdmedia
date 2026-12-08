@@ -17,4 +17,5 @@ export * from './inference';
 export * from './studio-ai-bridge';
 export * from './rpc';
 export * from './studio-rpc-bridge';
+export * from './studio-rpc-tab-agent';
 export { isEffortSupportedForModel, normalizeEffortForModel } from '../chat/types';
