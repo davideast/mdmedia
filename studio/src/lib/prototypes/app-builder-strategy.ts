@@ -68,6 +68,7 @@ const KEY_WORKSPACE_FILES = [
   'public/styles.css',
   'index.html',
   'src/lib/utils.ts',
+  'src/lib/studio.ts',
   'src/main.tsx',
   'src/main.jsx',
   'src/App.tsx',
@@ -244,6 +245,15 @@ export async function buildSandboxWorkspaceContextXml(
   ];
   if (keyFileSections.length > 0) {
     lines.push('<key_files>', ...keyFileSections, '</key_files>');
+  }
+  if (includeKeyFiles) {
+    lines.push(
+      '<studio_runtime>',
+      'Injected global inside every preview iframe: window.studio.ai.generate({ prompt, system?, json?, model? }) -> Promise<{ text, model }>.',
+      'Models: gemini-4-hydrogen (default), gemini-3.5-flash-lite, gemini-4-neon. Combined prompt+system <= 16,000 chars, 30s timeout, 30 calls/min.',
+      'No API key is needed or allowed inside prototypes. On Vite workspaces src/lib/studio.ts re-exports typed generateText() as an optional convenience.',
+      '</studio_runtime>',
+    );
   }
   lines.push('</workspace_context>');
   return lines.join('\n');
@@ -481,7 +491,7 @@ function formatVerificationRepairPrompt(
     'Live preview verification detected the following compile or runtime issue(s) before completion:',
     ...issues.map((issue, idx) => `${idx + 1}. ${issue}`),
     '',
-    'Fix all reported issues now using `apply_workspace_changes` (or `edit`/`write`), ensure the root entry (`src/App.tsx` or `server.mjs`) compiles and renders cleanly without missing imports or unsupported packages, and then summarize the verified app concisely.',
+    'Fix all reported issues now using `apply_workspace_changes` (or `edit`/`write`), ensure the root entry (`src/App.tsx` or `server.mjs`) compiles and renders cleanly without missing imports or unsupported packages (use `window.studio.ai.generate(...)` for AI features instead of SDK/API keys), and then summarize the verified app concisely.',
     '</verification_failed>',
   ].join('\n');
 }
@@ -496,7 +506,7 @@ function formatArtifactStreamRepairPrompt(
     'Live preview verification detected the following compile or runtime issue(s) after applying your workspace changes:',
     ...issues.map((issue, idx) => `${idx + 1}. ${issue}`),
     '',
-    'Emit targeted `<edit path="..."><search>...</search><replace>...</replace></edit>` or complete `<file path="...">...</file>` blocks now to fix every issue above (refer to the updated `<workspace_context>` in the system prompt for current file contents). Ensure the root entry (`src/App.tsx` or `server.mjs`) compiles and renders cleanly with zero missing imports or unsupported packages, followed by one concise sentence confirming the fix.',
+    'Emit targeted `<edit path="..."><search>...</search><replace>...</replace></edit>` or complete `<file path="...">...</file>` blocks now to fix every issue above (refer to the updated `<workspace_context>` in the system prompt for current file contents; use `window.studio.ai.generate(...)` for AI features instead of SDK/API keys). Ensure the root entry (`src/App.tsx` or `server.mjs`) compiles and renders cleanly with zero missing imports or unsupported packages, followed by one concise sentence confirming the fix.',
     '</verification_failed>',
   ].join('\n');
 }

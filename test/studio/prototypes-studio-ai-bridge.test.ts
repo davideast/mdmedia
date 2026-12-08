@@ -4,6 +4,11 @@ import {
   STUDIO_AI_RESPONSE_CHANNEL,
   STUDIO_PREVIEW_EXTRA_CLIENT_SCRIPT,
   attachStudioAiHostRelay,
+  buildPrototypeBuilderSystemPrompt,
+  buildSandboxWorkspaceContextXml,
+  buildViteReactStarterFiles,
+  createPrototypeRuntimeSandbox,
+  type PrototypeRuntimeSandboxPort,
 } from '../../studio/src/lib/prototypes';
 
 interface StudioGuestWindow {
@@ -470,5 +475,108 @@ describe('Studio prototype AI bridge (window.studio.ai & host relay)', () => {
     relay.dispose();
     expect(relay.inFlightCount()).toBe(0);
     expect(abortedCount).toBe(1);
+  });
+});
+
+describe('Prototype builder inference knowledge & starter helper', () => {
+  it('documents window.studio.ai.generate in both builder system prompt modes without referencing disallowed models', () => {
+    for (const artifactStream of [false, true]) {
+      const prompt = buildPrototypeBuilderSystemPrompt('Meal Planner', { artifactStream });
+      expect(prompt).toContain('window.studio.ai.generate');
+      expect(prompt).toContain('gemini-4-hydrogen');
+      expect(prompt).toContain('gemini-3.5-flash-lite');
+      expect(prompt).toContain('gemini-4-neon');
+      expect(prompt).toContain('16,000');
+      expect(prompt).toContain('30 calls');
+      expect(prompt).toContain('src/lib/studio.ts');
+      expect(prompt).not.toContain('gemini-4-carbon');
+    }
+  });
+
+  it('includes typed src/lib/studio.ts helper in the vite-react starter and surfaces it in workspace context XML', async () => {
+    const starter = buildViteReactStarterFiles('Tip Splitter');
+    const helper = starter['/workspace/src/lib/studio.ts'];
+    expect(helper).toBeDefined();
+    expect(helper).toContain('export function generateText(');
+    expect(helper).toContain('window.studio?.ai');
+    expect(helper).toContain('Inference works only in the Studio preview.');
+    expect(helper).not.toContain('GEMINI_API_KEY');
+
+    const files = new Map<string, string>(Object.entries(starter));
+    const port: PrototypeRuntimeSandboxPort = {
+      async readFile(p) {
+        const val = files.get(p);
+        if (val === undefined) throw new Error(`ENOENT: ${p}`);
+        return val;
+      },
+      async readFileBytes(p) {
+        return new TextEncoder().encode(await this.readFile(p));
+      },
+      async writeFile(p, d) {
+        files.set(p, typeof d === 'string' ? d : new TextDecoder().decode(d));
+      },
+      async readdir(dir) {
+        const prefix = dir.endsWith('/') ? dir : `${dir}/`;
+        const seen = new Set<string>();
+        for (const p of files.keys()) {
+          if (!p.startsWith(prefix)) continue;
+          const rest = p.slice(prefix.length);
+          const slash = rest.indexOf('/');
+          seen.add(slash === -1 ? rest : rest.slice(0, slash));
+        }
+        return [...seen].sort();
+      },
+      async stat(p) {
+        const val = files.get(p);
+        if (val !== undefined) return { type: 'file', size: val.length };
+        return { type: 'directory', size: 0 };
+      },
+      async lstat(p) {
+        return this.stat(p);
+      },
+      async mkdir() {},
+      async rm(p) {
+        files.delete(p);
+      },
+      async rename(a, b) {
+        const val = files.get(a);
+        if (val !== undefined) {
+          files.delete(a);
+          files.set(b, val);
+        }
+      },
+      async listFiles() {
+        return [...files.entries()].map(([path, content]) => ({
+          path,
+          relativePath: path.replace(/^\/workspace\//, ''),
+          type: 'file' as const,
+          size: content.length,
+        }));
+      },
+      async install() {},
+      async spawn() {
+        return { pid: 1 };
+      },
+      async kill() {},
+      onOutput() {
+        return () => {};
+      },
+      onProcessExit() {
+        return () => {};
+      },
+    };
+
+    const sandbox = createPrototypeRuntimeSandbox(port, { diagnosticsSettleMs: 0 });
+    const xml = await buildSandboxWorkspaceContextXml(sandbox);
+    expect(xml).toContain('- src/lib/studio.ts');
+    expect(xml).toContain('<file path="src/lib/studio.ts">');
+    expect(xml).toContain('<studio_runtime>');
+    expect(xml).toContain('window.studio.ai.generate');
+
+    const compact = await buildSandboxWorkspaceContextXml(sandbox, undefined, {
+      includeKeyFiles: false,
+    });
+    expect(compact).not.toContain('<studio_runtime>');
+    expect(compact).not.toContain('<key_files>');
   });
 });
