@@ -84,6 +84,7 @@ import {
   buildStudioPreviewClientScript,
   buildViteReactStarterFiles,
   attachStudioAiHostRelay,
+  attachStudioStateHostBridge,
   createManagedPreviewDriver,
   createPracticePreviewBridge,
   createPrototypeAgentController,
@@ -114,6 +115,7 @@ import {
   type PrototypeAgentController,
   type PrototypeContainerRecovery,
   type PrototypeRpcTabAgent,
+  type PrototypeStateEntry,
   type StudioPrototypeModelClient,
   type WorkspaceFileEntry,
 } from '@/lib/prototypes';
@@ -736,6 +738,120 @@ function PrototypeEditor({
         window.removeEventListener('beforeunload', handlePageHide);
         agent?.dispose();
         rpcBridge.dispose();
+      };
+    };
+
+    const currentUid = auth().currentUser?.uid;
+    if (currentUid) {
+      attachForUid(currentUid);
+    }
+    const stopAuth = onAuthStateChanged(auth(), (nextUser) => {
+      if (disposed) return;
+      if (nextUser?.uid) {
+        attachForUid(nextUser.uid);
+      } else {
+        detachActive();
+      }
+    });
+
+    return () => {
+      disposed = true;
+      stopAuth();
+      detachActive();
+    };
+  }, [apiPath, id, previewUrl]);
+
+  // Live persistent prototype state listener and postMessage bridge (`window.studio.state`)
+  useEffect(() => {
+    if (!previewUrl) return;
+
+    let activeStop: (() => void) | null = null;
+    let activeUid: string | null = null;
+    let disposed = false;
+
+    const detachActive = () => {
+      if (activeStop) {
+        activeStop();
+        activeStop = null;
+      }
+      activeUid = null;
+    };
+
+    const attachForUid = (uid: string) => {
+      if (disposed || activeUid === uid) return;
+      detachActive();
+      activeUid = uid;
+
+      const bridge = attachStudioStateHostBridge({
+        apiPath,
+        getContentWindow: () => previewIframeRef.current?.contentWindow ?? null,
+        getPreviewOrigin: () => {
+          if (previewOriginRef.current) return previewOriginRef.current;
+          if (!previewUrlRef.current) return null;
+          try {
+            return new URL(previewUrlRef.current, window.location.origin).origin;
+          } catch {
+            return null;
+          }
+        },
+        fetchImpl: async (url, init) => {
+          const token = await auth().currentUser?.getIdToken();
+          if (!token) {
+            return new Response(
+              JSON.stringify({
+                error: { code: 'unauthenticated', message: 'Please sign in to Studio.' },
+              }),
+              { status: 401, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return fetch(url, {
+            ...init,
+            headers: {
+              ...(init.headers as Record<string, string> | undefined),
+              Authorization: `Bearer ${token}`,
+            },
+          });
+        },
+        subscribeEntries: (onEntries) => {
+          const stateQuery = query(
+            collection(db(), 'prototypes', id, 'state'),
+            where('ownerUid', '==', uid),
+          );
+          return retryDeniedListener(
+            (onError) =>
+              onSnapshot(
+                stateQuery,
+                (snapshot) => {
+                  const entries: PrototypeStateEntry[] = [];
+                  for (const doc of snapshot.docs) {
+                    const data = doc.data() as Record<string, unknown>;
+                    if (typeof data.valueJson !== 'string') continue;
+                    let parsedValue: unknown;
+                    try {
+                      parsedValue = JSON.parse(data.valueJson);
+                    } catch {
+                      continue;
+                    }
+                    entries.push({
+                      key: typeof data.key === 'string' && data.key ? data.key : doc.id,
+                      value: parsedValue,
+                      version: typeof data.version === 'number' ? data.version : 1,
+                      updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : 0,
+                      updatedBy: data.updatedBy === 'prototype' ? 'prototype' : 'api',
+                    });
+                  }
+                  onEntries(entries);
+                },
+                onError,
+              ),
+            () => {},
+            { retries: 4, delayMs: 400 },
+          );
+        },
+      });
+
+      activeStop = () => {
+        bridge.dispose();
       };
     };
 

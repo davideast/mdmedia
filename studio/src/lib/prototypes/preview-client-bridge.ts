@@ -19,6 +19,9 @@ import { buildContainerPreviewClientScript } from '@inbrowser/driver';
  * 6. Studio RPC bridge (`window.studio.rpc.register` / `unregister` + built-in `rpc.list`)
  *    answering parent-originated method calls (`mdmedia.prototype-studio-rpc-request` ->
  *    `mdmedia.prototype-studio-rpc-response`, change signal `mdmedia.prototype-studio-rpc-changed`).
+ * 7. Studio persistent state bridge (`window.studio.state.get` / `set` / `delete` / `subscribe`)
+ *    synced with Firestore via the host Studio tab (`mdmedia.prototype-studio-state-request` ->
+ *    `mdmedia.prototype-studio-state-response`, push stream `mdmedia.prototype-studio-state-sync`).
  */
 export const STUDIO_PREVIEW_EXTRA_CLIENT_SCRIPT = `;(function () {
   if (typeof window === 'undefined') return;
@@ -1906,6 +1909,473 @@ export const STUDIO_PREVIEW_EXTRA_CLIENT_SCRIPT = `;(function () {
       },
     };
     window.studio = rpcStudioNs;
+  }
+
+  if (!window.__mdmediaStudioStateBridgeInstalled) {
+    window.__mdmediaStudioStateBridgeInstalled = true;
+    var stateStudioNs = window.studio && typeof window.studio === 'object' ? window.studio : {};
+    var STATE_REQUEST_CHANNEL = 'mdmedia.prototype-studio-state-request';
+    var STATE_RESPONSE_CHANNEL = 'mdmedia.prototype-studio-state-response';
+    var STATE_SYNC_CHANNEL = 'mdmedia.prototype-studio-state-sync';
+    var STATE_KEY_RE = /^[A-Za-z][A-Za-z0-9._-]{0,63}$/;
+    var STATE_MAX_VALUE_BYTES = 64 * 1024;
+    var STATE_TIMEOUT_MS = 18000;
+    var STATE_PREVIEW_ONLY_MSG = 'State works only in the Studio preview.';
+
+    var stateEncoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+    var statePending = new Map();
+    var stateConfirmed = new Map();
+    var stateSubscribers = new Map();
+    var stateOptimisticToken = new Map();
+    var stateLastDispatchedSig = new Map();
+    var stateReqSeq = 0;
+    var stateWriteSeq = 0;
+
+    function isForbiddenStateKey(key) {
+      return key === '__proto__' || key === 'constructor' || key === 'prototype';
+    }
+
+    function makeStateErr(code, message, status, currentVersion) {
+      var err = new Error(message || 'Studio state operation failed.');
+      err.name = 'StudioStateError';
+      err.code = code || 'state_failed';
+      if (typeof status === 'number') err.status = status;
+      if (typeof currentVersion === 'number') err.currentVersion = currentVersion;
+      return err;
+    }
+
+    function stateUtf8Length(str) {
+      if (stateEncoder) return stateEncoder.encode(str).byteLength;
+      return unescape(encodeURIComponent(str)).length;
+    }
+
+    function assertValidGuestStateKey(key) {
+      if (typeof key !== 'string' || !STATE_KEY_RE.test(key) || isForbiddenStateKey(key)) {
+        throw makeStateErr(
+          'invalid_state_key',
+          'State key must start with a letter and contain 1-64 letters, digits, ".", "_", or "-".',
+          400
+        );
+      }
+      return key;
+    }
+
+    function cloneStateJsonValue(value) {
+      if (value === undefined) {
+        throw makeStateErr('invalid_state_value', 'State value must not be undefined.', 400);
+      }
+      var seen = new Set();
+      function walk(node, depth) {
+        if (depth > 32) {
+          throw makeStateErr('invalid_state_value', 'State value exceeds maximum nesting depth.', 400);
+        }
+        if (node === null || typeof node === 'string' || typeof node === 'boolean') return node;
+        if (typeof node === 'number') {
+          if (!Number.isFinite(node)) {
+            throw makeStateErr('invalid_state_value', 'State value must not contain NaN or Infinity.', 400);
+          }
+          return node;
+        }
+        if (typeof node === 'bigint' || typeof node === 'function' || typeof node === 'symbol') {
+          throw makeStateErr('invalid_state_value', 'State value must be JSON-serializable.', 400);
+        }
+        if (typeof node === 'object') {
+          if (seen.has(node)) {
+            throw makeStateErr('invalid_state_value', 'State value contains a circular reference.', 400);
+          }
+          seen.add(node);
+          try {
+            if (Array.isArray(node)) {
+              return node.map(function (item) {
+                return item === undefined ? null : walk(item, depth + 1);
+              });
+            }
+            var proto = Object.getPrototypeOf(node);
+            if (proto !== Object.prototype && proto !== null) {
+              throw makeStateErr('invalid_state_value', 'State value must contain plain JSON objects only.', 400);
+            }
+            var out = {};
+            var keys = Object.keys(node);
+            for (var i = 0; i < keys.length; i++) {
+              var k = keys[i];
+              if (isForbiddenStateKey(k)) {
+                throw makeStateErr('invalid_state_value', 'State value contains forbidden property name "' + k + '".', 400);
+              }
+              if (node[k] === undefined) continue;
+              out[k] = walk(node[k], depth + 1);
+            }
+            return out;
+          } finally {
+            seen.delete(node);
+          }
+        }
+        throw makeStateErr('invalid_state_value', 'State value must be JSON-serializable.', 400);
+      }
+      var cloned = walk(value, 0);
+      var serialized = JSON.stringify(cloned);
+      var bytes = stateUtf8Length(serialized || 'null');
+      if (bytes > STATE_MAX_VALUE_BYTES) {
+        throw makeStateErr(
+          'state_value_too_large',
+          'State value exceeds the 64 KB limit (' + bytes + ' bytes).',
+          413
+        );
+      }
+      return { value: cloned, json: serialized };
+    }
+
+    function notifyStateSubscribers(key, value, meta, sig) {
+      if (sig !== undefined) {
+        if (stateLastDispatchedSig.get(key) === sig) return;
+        stateLastDispatchedSig.set(key, sig);
+      }
+      var set = stateSubscribers.get(key);
+      if (!set || set.size === 0) return;
+      var listeners = Array.from(set);
+      for (var i = 0; i < listeners.length; i++) {
+        try {
+          listeners[i](value, meta);
+        } catch {
+          // Isolate subscriber errors so other listeners keep receiving updates.
+        }
+      }
+    }
+
+    function requireParentFrame() {
+      return Boolean(window.parent && window.parent !== window && typeof window.parent.postMessage === 'function');
+    }
+
+    function cloneForRead(v) {
+      if (v === undefined) return undefined;
+      try {
+        return JSON.parse(JSON.stringify(v));
+      } catch {
+        return v;
+      }
+    }
+
+    function sendStateRequest(payload) {
+      if (!requireParentFrame()) {
+        return Promise.reject(makeStateErr('preview_only', STATE_PREVIEW_ONLY_MSG));
+      }
+      return new Promise(function (resolve, reject) {
+        var requestId = 'state_' + Date.now().toString(36) + '_' + ++stateReqSeq;
+        var timer = setTimeout(function () {
+          statePending.delete(requestId);
+          reject(makeStateErr('state_timeout', 'Timed out waiting for Studio state bridge.', 504));
+        }, STATE_TIMEOUT_MS);
+        statePending.set(requestId, { resolve: resolve, reject: reject, timer: timer });
+        try {
+          window.parent.postMessage(
+            Object.assign({ channel: STATE_REQUEST_CHANNEL, requestId: requestId }, payload),
+            '*'
+          );
+        } catch (postErr) {
+          clearTimeout(timer);
+          statePending.delete(requestId);
+          reject(
+            makeStateErr(
+              'state_failed',
+              postErr && postErr.message ? postErr.message : 'Failed to post state request.'
+            )
+          );
+        }
+      });
+    }
+
+    function applyConfirmedEntry(entry, notify) {
+      if (!entry || typeof entry.key !== 'string') return;
+      var valJson = JSON.stringify(entry.value);
+      var record = {
+        key: entry.key,
+        value: entry.value,
+        valueJson: valJson,
+        version: typeof entry.version === 'number' ? entry.version : 1,
+        updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : 0,
+        updatedBy: entry.updatedBy === 'prototype' ? 'prototype' : 'api',
+      };
+      var prev = stateConfirmed.get(entry.key);
+      if (prev && prev.version > record.version) return;
+      stateConfirmed.set(entry.key, record);
+      if (!notify) return;
+      if (stateOptimisticToken.has(entry.key) && record.updatedBy === 'prototype') {
+        return;
+      }
+      var sig = 'v:' + record.version + ':' + record.updatedBy + ':' + valJson;
+      if (stateLastDispatchedSig.get(entry.key) === 'opt:' + valJson && record.updatedBy === 'prototype') {
+        stateLastDispatchedSig.set(entry.key, sig);
+        return;
+      }
+      notifyStateSubscribers(
+        entry.key,
+        cloneForRead(record.value),
+        { version: record.version, updatedAt: record.updatedAt, updatedBy: record.updatedBy },
+        sig
+      );
+    }
+
+    window.addEventListener('message', function (ev) {
+      if (!window.parent || window.parent === window) return;
+      if (!ev || ev.source !== window.parent) return;
+      var data = ev.data;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.channel === STATE_RESPONSE_CHANNEL) {
+        var requestId = typeof data.requestId === 'string' ? data.requestId : '';
+        if (!requestId) return;
+        var pending = statePending.get(requestId);
+        if (!pending) return;
+        statePending.delete(requestId);
+        clearTimeout(pending.timer);
+        if (data.ok === true) {
+          pending.resolve(data.data);
+          return;
+        }
+        var errObj = data.error && typeof data.error === 'object' ? data.error : null;
+        pending.reject(
+          makeStateErr(
+            errObj && typeof errObj.code === 'string' ? errObj.code : 'state_failed',
+            errObj && typeof errObj.message === 'string' ? errObj.message : 'Studio state operation failed.',
+            errObj && typeof errObj.status === 'number' ? errObj.status : undefined,
+            errObj && typeof errObj.currentVersion === 'number' ? errObj.currentVersion : undefined
+          )
+        );
+        return;
+      }
+
+      if (data.channel === STATE_SYNC_CHANNEL) {
+        if (data.kind === 'snapshot' && Array.isArray(data.entries)) {
+          var seenKeys = new Set();
+          for (var i = 0; i < data.entries.length; i++) {
+            var item = data.entries[i];
+            if (!item || typeof item.key !== 'string') continue;
+            seenKeys.add(item.key);
+            applyConfirmedEntry(item, true);
+          }
+          stateConfirmed.forEach(function (_, oldKey) {
+            if (!seenKeys.has(oldKey)) {
+              stateConfirmed.delete(oldKey);
+              if (!stateOptimisticToken.has(oldKey)) {
+                notifyStateSubscribers(
+                  oldKey,
+                  undefined,
+                  { version: 0, updatedBy: 'api', deleted: true },
+                  'deleted'
+                );
+              }
+            }
+          });
+        } else if (data.kind === 'upsert' && data.entry && typeof data.entry === 'object') {
+          applyConfirmedEntry(data.entry, true);
+        } else if (data.kind === 'delete' && typeof data.key === 'string') {
+          var hadKey = stateConfirmed.delete(data.key);
+          if (hadKey || stateLastDispatchedSig.get(data.key) !== 'deleted') {
+            if (!stateOptimisticToken.has(data.key)) {
+              notifyStateSubscribers(
+                data.key,
+                undefined,
+                { version: 0, updatedBy: 'api', deleted: true },
+                'deleted'
+              );
+            }
+          }
+        }
+      }
+    });
+
+    stateStudioNs.state = {
+      get: function (key) {
+        if (!requireParentFrame()) {
+          return Promise.reject(makeStateErr('preview_only', STATE_PREVIEW_ONLY_MSG));
+        }
+        var cleanKey;
+        try {
+          cleanKey = assertValidGuestStateKey(key);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        return sendStateRequest({ op: 'get', key: cleanKey }).then(function (data) {
+          if (data && data.exists === true && data.entry) {
+            applyConfirmedEntry(data.entry, false);
+            return cloneForRead(data.entry.value);
+          }
+          stateConfirmed.delete(cleanKey);
+          return undefined;
+        });
+      },
+      set: function (key, value, options) {
+        if (!requireParentFrame()) {
+          return Promise.reject(makeStateErr('preview_only', STATE_PREVIEW_ONLY_MSG));
+        }
+        var cleanKey;
+        var cloned;
+        try {
+          cleanKey = assertValidGuestStateKey(key);
+          cloned = cloneStateJsonValue(value);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        var ifVersion =
+          options && typeof options === 'object' && options.ifVersion !== undefined
+            ? options.ifVersion
+            : undefined;
+        if (ifVersion !== undefined && (typeof ifVersion !== 'number' || !Number.isInteger(ifVersion) || ifVersion < 0)) {
+          return Promise.reject(
+            makeStateErr('invalid_state_request', 'ifVersion must be a non-negative integer.', 400)
+          );
+        }
+
+        var prevConfirmed = stateConfirmed.get(cleanKey);
+        var optimisticVer = prevConfirmed ? prevConfirmed.version + 1 : 1;
+        var token = ++stateWriteSeq;
+        stateOptimisticToken.set(cleanKey, token);
+        notifyStateSubscribers(
+          cleanKey,
+          cloneForRead(cloned.value),
+          { version: optimisticVer, updatedAt: Date.now(), updatedBy: 'prototype' },
+          'opt:' + cloned.json
+        );
+
+        var payload = { op: 'set', key: cleanKey, value: cloned.value };
+        if (ifVersion !== undefined) payload.ifVersion = ifVersion;
+
+        return sendStateRequest(payload).then(
+          function (data) {
+            var entry = data && data.entry ? data.entry : null;
+            if (stateOptimisticToken.get(cleanKey) === token) {
+              stateOptimisticToken.delete(cleanKey);
+            }
+            if (entry) {
+              var prevJson = JSON.stringify(entry.value);
+              var existingConfirmed = stateConfirmed.get(cleanKey);
+              if (!existingConfirmed || entry.version >= existingConfirmed.version) {
+                stateConfirmed.set(cleanKey, {
+                  key: cleanKey,
+                  value: entry.value,
+                  valueJson: prevJson,
+                  version: entry.version,
+                  updatedAt: entry.updatedAt,
+                  updatedBy: entry.updatedBy === 'prototype' ? 'prototype' : 'api',
+                });
+                stateLastDispatchedSig.set(
+                  cleanKey,
+                  'v:' + entry.version + ':' + (entry.updatedBy === 'prototype' ? 'prototype' : 'api') + ':' + prevJson
+                );
+              }
+              return {
+                version: entry.version,
+                updatedAt: entry.updatedAt,
+                updatedBy: entry.updatedBy === 'prototype' ? 'prototype' : 'api',
+              };
+            }
+            return { version: optimisticVer, updatedAt: Date.now(), updatedBy: 'prototype' };
+          },
+          function (err) {
+            if (stateOptimisticToken.get(cleanKey) === token) {
+              stateOptimisticToken.delete(cleanKey);
+              var rollback = stateConfirmed.get(cleanKey);
+              if (rollback) {
+                var rSig = 'rb:' + rollback.version + ':' + rollback.updatedBy + ':' + rollback.valueJson;
+                notifyStateSubscribers(
+                  cleanKey,
+                  cloneForRead(rollback.value),
+                  {
+                    version: rollback.version,
+                    updatedAt: rollback.updatedAt,
+                    updatedBy: rollback.updatedBy,
+                  },
+                  rSig
+                );
+              } else {
+                notifyStateSubscribers(
+                  cleanKey,
+                  undefined,
+                  { version: 0, updatedBy: 'api', deleted: true },
+                  'rb:deleted'
+                );
+              }
+            }
+            throw err;
+          }
+        );
+      },
+      delete: function (key) {
+        if (!requireParentFrame()) {
+          return Promise.reject(makeStateErr('preview_only', STATE_PREVIEW_ONLY_MSG));
+        }
+        var cleanKey;
+        try {
+          cleanKey = assertValidGuestStateKey(key);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        var token = ++stateWriteSeq;
+        stateOptimisticToken.set(cleanKey, token);
+        notifyStateSubscribers(
+          cleanKey,
+          undefined,
+          { version: 0, updatedBy: 'prototype', deleted: true },
+          'opt:deleted'
+        );
+        return sendStateRequest({ op: 'delete', key: cleanKey }).then(
+          function () {
+            if (stateOptimisticToken.get(cleanKey) === token) {
+              stateOptimisticToken.delete(cleanKey);
+            }
+            stateConfirmed.delete(cleanKey);
+            stateLastDispatchedSig.set(cleanKey, 'deleted');
+          },
+          function (err) {
+            if (stateOptimisticToken.get(cleanKey) === token) {
+              stateOptimisticToken.delete(cleanKey);
+              var rollback = stateConfirmed.get(cleanKey);
+              if (rollback) {
+                var rSig = 'rb:' + rollback.version + ':' + rollback.updatedBy + ':' + rollback.valueJson;
+                notifyStateSubscribers(
+                  cleanKey,
+                  cloneForRead(rollback.value),
+                  {
+                    version: rollback.version,
+                    updatedAt: rollback.updatedAt,
+                    updatedBy: rollback.updatedBy,
+                  },
+                  rSig
+                );
+              }
+            }
+            throw err;
+          }
+        );
+      },
+      subscribe: function (key, callback) {
+        var cleanKey = assertValidGuestStateKey(key);
+        if (typeof callback !== 'function') {
+          throw makeStateErr('invalid_state_request', 'subscribe requires a callback function.', 400);
+        }
+        var set = stateSubscribers.get(cleanKey);
+        if (!set) {
+          set = new Set();
+          stateSubscribers.set(cleanKey, set);
+        }
+        set.add(callback);
+        return function () {
+          var bucket = stateSubscribers.get(cleanKey);
+          if (!bucket) return;
+          bucket.delete(callback);
+          if (bucket.size === 0) stateSubscribers.delete(cleanKey);
+        };
+      },
+    };
+    window.studio = stateStudioNs;
+
+    // Ask the Studio host tab for the latest cached snapshot (covers iframe reloads).
+    if (requireParentFrame()) {
+      try {
+        window.parent.postMessage({ channel: STATE_REQUEST_CHANNEL, op: 'ready' }, '*');
+      } catch {
+        // Ignore if parent frame is unreachable during unload.
+      }
+    }
   }
 })();`;
 
