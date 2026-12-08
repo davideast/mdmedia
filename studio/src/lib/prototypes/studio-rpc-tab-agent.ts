@@ -1,36 +1,41 @@
 /**
- * Tab-side RPC lifecycle coordinator for an open Studio prototype tab.
+ * Host-side RPC tab lifecycle manager.
  *
- * Orchestrates:
+ * Coordinates three responsibilities for a single open Studio prototype tab:
  * 1. Periodic session heartbeats (`POST .../rpc/session`) carrying the preview
- *    iframe's registered method list (`rpc.list`), plus debounced immediate
- *    updates whenever the guest calls `register()` / `unregister()`.
- * 2. Live handling of pending call records delivered by a Firestore listener
- *    port (`prototypes/{id}/rpcCalls`).
- * 3. Atomic claim via `POST .../rpc/calls/[callId]/claim`, executing the method
- *    over the host `StudioRpcHostBridge` only if this tab won the claim, and
- *    posting the outcome to `POST .../rpc/calls/[callId]/result`.
- * 4. Clean teardown on unmount/close: stops timers, detaches the listener, and
- *    sends `{ tabId, disconnect: true }` with `keepalive: true` so the last
- *    closed tab flips the prototype offline right away.
+ *    iframe's registered RPC method list so callers know the tab is live and
+ *    can keep a persisted method manifest across offline sessions (`probed`).
+ * 2. Sequential FIFO queue draining from a live Firestore listener on
+ *    `prototypes/{id}/rpcCalls`, waiting until the preview has answered
+ *    `rpc.list` and registered each call's method before claiming it (`POST
+ *    .../claim`), executing inside the claim lease over `postMessage`, and
+ *    posting the result (`POST .../result`).
+ * 3. Immediate best-effort keepalive disconnect when the tab unmounts or closes
+ *    so external agents observe `online: false` right away.
  *
- * Pure TypeScript with no Firebase SDK imports inside the core coordinator so
- * every transition is deterministically testable without network access.
+ * Pure browser-compatible TypeScript with injected Firebase/fetch seams so all
+ * ordering, readiness, grace expiry, racing, and cleanup paths can be unit-tested
+ * without a browser or network.
  */
 
 import {
-  PROTOTYPE_RPC_BRIDGE_TIMEOUT_MS,
+  PROTOTYPE_RPC_BUILTIN_LIST,
+  PROTOTYPE_RPC_CLAIM_LEASE_MS,
   PROTOTYPE_RPC_HEARTBEAT_INTERVAL_MS,
   type PrototypeRpcCallStatus,
   type PrototypeRpcMethodDescriptor,
 } from './rpc';
 import { StudioRpcBridgeError, type StudioRpcHostBridge } from './studio-rpc-bridge';
 
+/** Wait up to 15s after first `rpc.list` probe before failing calls whose method never registers. */
+export const PROTOTYPE_RPC_MISSING_METHOD_GRACE_MS = 15_000;
+
 export interface ObservedRpcCallDoc {
   id: string;
   method: string;
   params: Record<string, unknown>;
   status: PrototypeRpcCallStatus;
+  createdAt?: number;
   expiresAt: number;
 }
 
@@ -56,7 +61,11 @@ export interface PrototypeRpcTabAgentOptions {
   methodChangeDebounceMs?: number;
   /** Timeout for probing `rpc.list` during heartbeat (defaults to 2s). */
   listProbeTimeoutMs?: number;
-  /** Clock function for checking `expiresAt` (defaults to `Date.now`). */
+  /** Grace window before a queued call for an unregistered method fails as `rpc_method_not_found`. */
+  missingMethodGraceMs?: number;
+  /** Claim lease duration safety cap in ms (defaults to `PROTOTYPE_RPC_CLAIM_LEASE_MS`). */
+  claimLeaseMs?: number;
+  /** Clock function for checking expiry/grace timers (defaults to `Date.now`). */
   now?: () => number;
 }
 
@@ -83,6 +92,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+function sortCallsOldestFirst(calls: readonly ObservedRpcCallDoc[]): ObservedRpcCallDoc[] {
+  return [...calls].sort((a, b) => {
+    const ca = typeof a.createdAt === 'number' && Number.isFinite(a.createdAt) ? a.createdAt : 0;
+    const cb = typeof b.createdAt === 'number' && Number.isFinite(b.createdAt) ? b.createdAt : 0;
+    if (ca !== cb) return ca - cb;
+    return a.id.localeCompare(b.id);
+  });
+}
+
 export function createPrototypeRpcTabAgent(
   options: PrototypeRpcTabAgentOptions,
 ): PrototypeRpcTabAgent {
@@ -98,18 +116,37 @@ export function createPrototypeRpcTabAgent(
     options.methodChangeDebounceMs ?? 120,
   );
   const listProbeTimeoutMs = Math.max(10, options.listProbeTimeoutMs ?? 2_000);
+  const missingMethodGraceMs = Math.max(
+    0,
+    options.missingMethodGraceMs ?? PROTOTYPE_RPC_MISSING_METHOD_GRACE_MS,
+  );
+  const claimLeaseMs = Math.max(1_000, options.claimLeaseMs ?? PROTOTYPE_RPC_CLAIM_LEASE_MS);
   const now = options.now ?? Date.now;
 
   const sessionUrl = `${options.apiPath}/rpc/session`;
-  const claimedOrSeenIds = new Set<string>();
+  const handledOrSeenIds = new Set<string>();
+  const latestPendingById = new Map<string, ObservedRpcCallDoc>();
   let latestMethods: PrototypeRpcMethodDescriptor[] = options.bridge.getLastKnownMethods();
+  let registeredNames = new Set<string>(latestMethods.map((m) => m.name));
+  let firstReadyAt: number | null = null;
   let cachedToken: string | null = null;
   let disposed = false;
   let disconnectedSent = false;
-  let inFlightCalls = 0;
+  let draining = false;
+  let drainRequested = false;
+  let emptyProbeStreak = 0;
   let pendingHeartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
   const activeAbortController = new AbortController();
+
+  const markMethods = (methods: readonly PrototypeRpcMethodDescriptor[], ready: boolean): void => {
+    latestMethods = [...methods];
+    registeredNames = new Set(methods.map((m) => m.name));
+    if (ready && firstReadyAt === null) {
+      firstReadyAt = now();
+    }
+  };
 
   const resolveToken = async (): Promise<string | null> => {
     try {
@@ -124,53 +161,76 @@ export function createPrototypeRpcTabAgent(
     }
   };
 
-  const postSession = async (methods: readonly PrototypeRpcMethodDescriptor[]): Promise<boolean> => {
-    if (disposed) return false;
+  const clearGraceTimer = () => {
+    if (graceTimer !== null) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+  };
+
+  const scheduleGraceRetry = (delayMs: number) => {
+    if (disposed || graceTimer !== null) return;
+    graceTimer = setTimeout(() => {
+      graceTimer = null;
+      if (!disposed) void pumpQueue();
+    }, Math.max(5, delayMs));
+  };
+
+  const isMethodReady = (method: string): boolean =>
+    method === PROTOTYPE_RPC_BUILTIN_LIST || registeredNames.has(method);
+
+  const claimAndPostMissingMethod = async (doc: ObservedRpcCallDoc): Promise<void> => {
+    if (disposed) return;
+    handledOrSeenIds.add(doc.id);
+    latestPendingById.delete(doc.id);
+
     const token = await resolveToken();
-    if (!token || disposed) return false;
-    try {
-      const res = await fetchFn(sessionUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+    if (!token || disposed) return;
+
+    const claimUrl = `${options.apiPath}/rpc/calls/${encodeURIComponent(doc.id)}/claim`;
+    const claimRes = await fetchFn(claimUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ tabId }),
+      signal: activeAbortController.signal,
+    }).catch(() => null);
+    if (!claimRes || !claimRes.ok || disposed) return;
+    const claimBody = (await claimRes.json().catch(() => null)) as { claimed?: boolean } | null;
+    if (!claimBody || claimBody.claimed !== true) return;
+
+    const resultToken = (await resolveToken()) ?? token;
+    const resultUrl = `${options.apiPath}/rpc/calls/${encodeURIComponent(doc.id)}/result`;
+    await fetchFn(resultUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${resultToken}`,
+      },
+      body: JSON.stringify({
+        tabId,
+        ok: false,
+        error: {
+          code: 'rpc_method_not_found',
+          message: `RPC method "${doc.method}" was not registered by this prototype.`,
         },
-        body: JSON.stringify({ tabId, methods }),
-        signal: activeAbortController.signal,
-      });
-      if (res.ok) {
-        disconnectedSent = false;
-      }
-      return res.ok;
-    } catch {
-      return false;
-    }
+      }),
+    }).catch(() => {});
   };
 
-  const sendHeartbeat = async (): Promise<boolean> => {
-    if (disposed) return false;
-    try {
-      const liveMethods = await options.bridge.listMethods({
-        timeoutMs: listProbeTimeoutMs,
-        signal: activeAbortController.signal,
-      });
-      latestMethods = liveMethods;
-    } catch {
-      // Keep last known methods if preview iframe hasn't finished booting yet.
-      latestMethods = options.bridge.getLastKnownMethods();
-    }
-    if (disposed) return false;
-    return postSession(latestMethods);
-  };
-
-  const handlePendingCall = async (doc: ObservedRpcCallDoc): Promise<void> => {
+  const executeSingleCall = async (doc: ObservedRpcCallDoc): Promise<void> => {
     if (disposed) return;
     if (doc.status !== 'pending') return;
-    if (typeof doc.expiresAt === 'number' && doc.expiresAt <= now()) return;
-    if (claimedOrSeenIds.has(doc.id)) return;
-    claimedOrSeenIds.add(doc.id);
+    if (typeof doc.expiresAt === 'number' && doc.expiresAt <= now()) {
+      latestPendingById.delete(doc.id);
+      return;
+    }
+    if (handledOrSeenIds.has(doc.id)) return;
+    handledOrSeenIds.add(doc.id);
+    latestPendingById.delete(doc.id);
 
-    inFlightCalls += 1;
     try {
       const token = await resolveToken();
       if (!token || disposed) return;
@@ -196,6 +256,7 @@ export function createPrototypeRpcTabAgent(
         call?: {
           method?: string;
           params?: Record<string, unknown>;
+          leaseExpiresAt?: number | null;
           expiresAt?: number;
         };
       } | null;
@@ -209,12 +270,14 @@ export function createPrototypeRpcTabAgent(
         : isPlainRecord(doc.params)
           ? doc.params
           : {};
-      const expiresAt =
-        typeof claimBody.call?.expiresAt === 'number' ? claimBody.call.expiresAt : doc.expiresAt;
-      const remainingMs =
-        typeof expiresAt === 'number' && Number.isFinite(expiresAt)
-          ? Math.max(500, Math.min(PROTOTYPE_RPC_BRIDGE_TIMEOUT_MS, expiresAt - now()))
-          : PROTOTYPE_RPC_BRIDGE_TIMEOUT_MS;
+
+      const leaseDeadline =
+        typeof claimBody.call?.leaseExpiresAt === 'number' &&
+        Number.isFinite(claimBody.call.leaseExpiresAt)
+          ? claimBody.call.leaseExpiresAt
+          : now() + claimLeaseMs;
+      const leaseSafetyBudget = Math.max(500, leaseDeadline - now() - 1_000);
+      const execTimeoutMs = Math.max(500, Math.min(claimLeaseMs - 1_000, leaseSafetyBudget));
 
       let resultPayload:
         | { tabId: string; ok: true; result: unknown }
@@ -222,7 +285,7 @@ export function createPrototypeRpcTabAgent(
 
       try {
         const result = await options.bridge.call(method, params, {
-          timeoutMs: remainingMs,
+          timeoutMs: execTimeoutMs,
           signal: activeAbortController.signal,
         });
         resultPayload = { tabId, ok: true, result };
@@ -248,25 +311,162 @@ export function createPrototypeRpcTabAgent(
         body: JSON.stringify(resultPayload),
       }).catch(() => {});
     } catch {
-      // Suppress transient claim/network failure; server expires call automatically.
-    } finally {
-      inFlightCalls = Math.max(0, inFlightCalls - 1);
+      // Suppress transient claim/network failure; server handles expiry/lease automatically.
     }
+  };
+
+  const pumpQueue = async (): Promise<void> => {
+    if (disposed || firstReadyAt === null) return;
+    if (draining) {
+      drainRequested = true;
+      return;
+    }
+    draining = true;
+    try {
+      while (!disposed) {
+        drainRequested = false;
+        const at = now();
+        const queued: ObservedRpcCallDoc[] = [];
+        for (const [id, doc] of latestPendingById.entries()) {
+          if (handledOrSeenIds.has(id) || doc.status !== 'pending') {
+            latestPendingById.delete(id);
+            continue;
+          }
+          if (typeof doc.expiresAt === 'number' && doc.expiresAt <= at) {
+            latestPendingById.delete(id);
+            continue;
+          }
+          queued.push(doc);
+        }
+        if (queued.length === 0) break;
+
+        const ordered = sortCallsOldestFirst(queued);
+        const head = ordered[0]!;
+
+        if (isMethodReady(head.method)) {
+          await executeSingleCall(head);
+          continue;
+        }
+
+        // Method is not yet registered. Wait up to `missingMethodGraceMs` after the
+        // preview first answered `rpc.list`, doing one last live probe before failing.
+        const elapsed = at - firstReadyAt;
+        if (elapsed < missingMethodGraceMs) {
+          scheduleGraceRetry(missingMethodGraceMs - elapsed);
+          break;
+        }
+
+        try {
+          const fresh = await options.bridge.listMethods({
+            timeoutMs: listProbeTimeoutMs,
+            signal: activeAbortController.signal,
+          });
+          markMethods(fresh, true);
+        } catch {
+          // Keep current registry if probe fails transiently.
+        }
+        if (disposed) break;
+
+        if (isMethodReady(head.method)) {
+          await executeSingleCall(head);
+          continue;
+        }
+
+        await claimAndPostMissingMethod(head);
+      }
+    } finally {
+      draining = false;
+      if (drainRequested && !disposed) {
+        drainRequested = false;
+        void pumpQueue();
+      }
+    }
+  };
+
+  const postSession = async (
+    methods: readonly PrototypeRpcMethodDescriptor[],
+    probed: boolean,
+  ): Promise<boolean> => {
+    if (disposed) return false;
+    const token = await resolveToken();
+    if (!token || disposed) return false;
+    try {
+      const res = await fetchFn(sessionUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ tabId, methods, probed }),
+        signal: activeAbortController.signal,
+      });
+      if (res.ok) {
+        disconnectedSent = false;
+      }
+      return res.ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const sendHeartbeat = async (): Promise<boolean> => {
+    if (disposed) return false;
+    let probed = false;
+    let answered = false;
+    try {
+      const liveMethods = await options.bridge.listMethods({
+        timeoutMs: listProbeTimeoutMs,
+        signal: activeAbortController.signal,
+      });
+      answered = true;
+      markMethods(liveMethods, true);
+      if (liveMethods.length > 0) {
+        emptyProbeStreak = 0;
+        probed = true;
+      } else {
+        // Avoid wiping a saved manifest on the very first boot heartbeat before
+        // the prototype's React effect registers its methods.
+        emptyProbeStreak += 1;
+        probed = emptyProbeStreak >= 2;
+      }
+    } catch {
+      // Keep last known methods if preview iframe hasn't finished booting yet.
+      latestMethods = options.bridge.getLastKnownMethods();
+      probed = false;
+    }
+    if (disposed) return false;
+    const ok = await postSession(latestMethods, probed);
+    if (answered && !disposed) {
+      void pumpQueue();
+    }
+    return ok;
   };
 
   const unsubscribeCalls = options.subscribeCalls((calls) => {
     if (disposed) return;
     // Prune handled IDs no longer present in the live snapshot when collection shrinks.
-    if (claimedOrSeenIds.size > 128 && inFlightCalls === 0) {
+    if (handledOrSeenIds.size > 128 && !draining) {
       const currentIds = new Set(calls.map((c) => c.id));
-      for (const seenId of [...claimedOrSeenIds]) {
-        if (!currentIds.has(seenId)) claimedOrSeenIds.delete(seenId);
+      for (const seenId of [...handledOrSeenIds]) {
+        if (!currentIds.has(seenId)) handledOrSeenIds.delete(seenId);
       }
     }
+    const activeIds = new Set<string>();
+    const at = now();
     for (const call of calls) {
-      if (call.status === 'pending' && !claimedOrSeenIds.has(call.id)) {
-        void handlePendingCall(call);
+      if (call.status !== 'pending') continue;
+      if (typeof call.expiresAt === 'number' && call.expiresAt <= at) continue;
+      activeIds.add(call.id);
+      if (!handledOrSeenIds.has(call.id)) {
+        latestPendingById.set(call.id, call);
       }
+    }
+    // Drop pending calls removed or canceled remotely before they were claimed.
+    for (const oldId of [...latestPendingById.keys()]) {
+      if (!activeIds.has(oldId)) latestPendingById.delete(oldId);
+    }
+    if (latestPendingById.size > 0 && firstReadyAt !== null) {
+      void pumpQueue();
     }
   });
 
@@ -298,21 +498,27 @@ export function createPrototypeRpcTabAgent(
     tabId,
     notifyMethodsChanged(methods) {
       if (disposed) return;
-      latestMethods = [...methods];
+      clearGraceTimer();
+      markMethods(methods, true);
+      emptyProbeStreak = methods.length === 0 ? 2 : 0;
       if (pendingHeartbeatTimer !== null) {
         clearTimeout(pendingHeartbeatTimer);
       }
       pendingHeartbeatTimer = setTimeout(() => {
         pendingHeartbeatTimer = null;
         if (disposed) return;
-        void postSession(latestMethods);
+        void postSession(latestMethods, true);
       }, methodChangeDebounceMs);
+      if (latestPendingById.size > 0) {
+        void pumpQueue();
+      }
     },
     sendHeartbeat,
     sendDisconnectKeepalive,
     dispose() {
       if (disposed) return;
       disposed = true;
+      clearGraceTimer();
       if (pendingHeartbeatTimer !== null) {
         clearTimeout(pendingHeartbeatTimer);
         pendingHeartbeatTimer = null;

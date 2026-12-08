@@ -16,7 +16,9 @@ export {
   PROTOTYPE_RPC_CHAT_TOOLS,
   callPrototypeRpcMethodTool,
   listPrototypeRpcMethodsTool,
+  readPrototypeStateTool,
   setPrototypeRpcToolsDepsForTests,
+  writePrototypeStateTool,
 } from './prototype-rpc-tools';
 export * from './types';
 

@@ -1056,9 +1056,10 @@ export function cn(...inputs: ClassValue[]): string {
   const studioTs = `/**
  * Typed convenience wrapper around the Studio preview runtime global
  * (\`window.studio\`). The global is injected directly into every preview,
- * so prototypes may also call \`window.studio.ai.generate(...)\` without
- * importing this file.
+ * so prototypes may also call \`window.studio.ai\`, \`window.studio.rpc\`,
+ * and \`window.studio.state\` without importing this file.
  */
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 export type StudioAiModel =
   | 'gemini-4-hydrogen'
@@ -1099,6 +1100,23 @@ export type StudioRpcHandler<TParams = Record<string, unknown>, TResult = unknow
   params: TParams,
 ) => TResult | Promise<TResult>;
 
+export interface StudioStateMeta {
+  version: number;
+  updatedBy: 'prototype' | 'api';
+  updatedAt?: number;
+  deleted?: boolean;
+}
+
+export interface StudioStateSetOptions {
+  ifVersion?: number;
+}
+
+export interface StudioStateSetResult {
+  version: number;
+  updatedAt: number;
+  updatedBy: 'prototype' | 'api';
+}
+
 export interface StudioPreviewGlobal {
   ai?: {
     generate(options: StudioAiGenerateOptions): Promise<StudioAiGenerateResult>;
@@ -1110,6 +1128,19 @@ export interface StudioPreviewGlobal {
       handler: StudioRpcHandler<TParams, TResult>,
     ): () => void;
     unregister(name: string): boolean;
+  };
+  state?: {
+    get<T = unknown>(key: string): Promise<T | undefined>;
+    set(
+      key: string,
+      value: unknown,
+      options?: StudioStateSetOptions,
+    ): Promise<StudioStateSetResult>;
+    delete(key: string): Promise<void>;
+    subscribe<T = unknown>(
+      key: string,
+      callback: (value: T | undefined, meta: StudioStateMeta) => void,
+    ): () => void;
   };
 }
 
@@ -1149,6 +1180,122 @@ export function unregisterRpcMethod(name: string): boolean {
     return false;
   }
   return rpc.unregister(name);
+}
+
+export function getStudioState<T = unknown>(key: string): Promise<T | undefined> {
+  const state = typeof window !== 'undefined' ? window.studio?.state : undefined;
+  if (!state || typeof state.get !== 'function') {
+    return Promise.reject(new Error('State works only in the Studio preview.'));
+  }
+  return state.get<T>(key);
+}
+
+export function setStudioState(
+  key: string,
+  value: unknown,
+  options?: StudioStateSetOptions,
+): Promise<StudioStateSetResult> {
+  const state = typeof window !== 'undefined' ? window.studio?.state : undefined;
+  if (!state || typeof state.set !== 'function') {
+    return Promise.reject(new Error('State works only in the Studio preview.'));
+  }
+  return state.set(key, value, options);
+}
+
+export function deleteStudioState(key: string): Promise<void> {
+  const state = typeof window !== 'undefined' ? window.studio?.state : undefined;
+  if (!state || typeof state.delete !== 'function') {
+    return Promise.reject(new Error('State works only in the Studio preview.'));
+  }
+  return state.delete(key);
+}
+
+export function subscribeStudioState<T = unknown>(
+  key: string,
+  callback: (value: T | undefined, meta: StudioStateMeta) => void,
+): () => void {
+  const state = typeof window !== 'undefined' ? window.studio?.state : undefined;
+  if (!state || typeof state.subscribe !== 'function') {
+    return () => {};
+  }
+  return state.subscribe<T>(key, callback);
+}
+
+/**
+ * React hook backed by \`window.studio.state\`. Hydrates from Firestore on mount,
+ * keeps external agent edits synced live, and falls back to in-memory state if
+ * opened outside Studio.
+ */
+export function useStudioState<T>(
+  key: string,
+  initialValue: T,
+): readonly [T, (next: T | ((prev: T) => T)) => void, { loaded: boolean; error: string | null }] {
+  const [value, setValueState] = useState<T>(initialValue);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const valueRef = useRef<T>(initialValue);
+  const initialRef = useRef<T>(initialValue);
+  valueRef.current = value;
+
+  useEffect(() => {
+    let active = true;
+    const state = typeof window !== 'undefined' ? window.studio?.state : undefined;
+    if (!state) {
+      setLoaded(true);
+      return;
+    }
+
+    const unsubscribe = state.subscribe<T>(key, (incoming, meta) => {
+      if (!active) return;
+      if (meta.deleted || incoming === undefined) {
+        valueRef.current = initialRef.current;
+        setValueState(initialRef.current);
+        return;
+      }
+      valueRef.current = incoming;
+      setValueState(incoming);
+    });
+
+    state
+      .get<T>(key)
+      .then((stored) => {
+        if (!active) return;
+        if (stored !== undefined) {
+          valueRef.current = stored;
+          setValueState(stored);
+        }
+        setError(null);
+        setLoaded(true);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : 'Could not load state.');
+        setLoaded(true);
+      });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [key]);
+
+  const setValue = useCallback(
+    (next: T | ((prev: T) => T)) => {
+      const resolved =
+        typeof next === 'function' ? (next as (prev: T) => T)(valueRef.current) : next;
+      valueRef.current = resolved;
+      setValueState(resolved);
+      const state = typeof window !== 'undefined' ? window.studio?.state : undefined;
+      if (!state) return;
+      void state.set(key, resolved).then(
+        () => setError(null),
+        (err) => setError(err instanceof Error ? err.message : 'Could not save state.'),
+      );
+    },
+    [key],
+  );
+
+  return [value, setValue, { loaded, error }] as const;
 }
 `;
 

@@ -153,10 +153,14 @@ describe('Prototype RPC tab agent (heartbeat, listener, claim, execute, result, 
     expect(requests.some((r) => r.url.includes('/call_lost/result'))).toBe(false);
 
     // Handler throwing maps cleanly to { ok: false, error: { code, message } }
+    agent.notifyMethodsChanged([
+      ...SAMPLE_METHODS,
+      { name: 'failMe', description: 'Throws error', params: { type: 'object', properties: {}, required: [] } },
+    ]);
     emitCalls!([
       { id: 'call_err', method: 'failMe', params: {}, status: 'pending', expiresAt: future },
     ]);
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 35));
     expect(execCount).toBe(2);
     const errPost = requests.find((r) => r.url.includes('/call_err/result'));
     expect(errPost?.body).toEqual({
@@ -293,5 +297,140 @@ describe('Prototype RPC tab agent (heartbeat, listener, claim, execute, result, 
 
     await new Promise((r) => setTimeout(r, 20));
     expect(await store.getActiveSession('alice', 'pt_race')).toBeNull();
+  });
+
+  it('drains backlog calls one at a time oldest-first and waits for preview readiness', async () => {
+    const started: string[] = [];
+    const finished: string[] = [];
+    const postedResults: Array<{ id: string; body: Record<string, unknown> }> = [];
+    const sessionPosts: Array<Record<string, unknown>> = [];
+    let previewAlive = false;
+    let liveMethods: PrototypeRpcMethodDescriptor[] = [];
+    let emitCalls: ((calls: readonly ObservedRpcCallDoc[]) => void) | null = null;
+    let activeCount = 0;
+    let maxConcurrent = 0;
+    let observedTimeoutMs: number | undefined;
+    let bill = 0;
+
+    const agent = createPrototypeRpcTabAgent({
+      apiPath: '/api/v1/prototypes/pt_fifo',
+      tabId: 'tab_fifo',
+      heartbeatIntervalMs: 60_000,
+      methodChangeDebounceMs: 5,
+      missingMethodGraceMs: 60,
+      getIdToken: async () => 'tok_fifo',
+      bridge: {
+        async listMethods() {
+          if (!previewAlive) throw new Error('iframe booting');
+          return liveMethods;
+        },
+        getLastKnownMethods() {
+          return liveMethods;
+        },
+        async call(method, params, opts) {
+          observedTimeoutMs = opts?.timeoutMs;
+          activeCount += 1;
+          maxConcurrent = Math.max(maxConcurrent, activeCount);
+          started.push(method);
+          await new Promise((r) => setTimeout(r, method === 'setBill' ? 25 : 5));
+          activeCount -= 1;
+          finished.push(method);
+          if (method === 'setBill') {
+            bill = Number(params.amount);
+            return { bill };
+          }
+          if (method === 'getTotals') {
+            return { bill };
+          }
+          throw new StudioRpcBridgeError('rpc_method_not_found', 'missing');
+        },
+      },
+      subscribeCalls(cb) {
+        emitCalls = cb;
+        return () => {};
+      },
+      fetchImpl: async (url, init) => {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        if (url.endsWith('/rpc/session')) {
+          sessionPosts.push(body);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        const claimMatch = /\/calls\/([^/]+)\/claim$/.exec(url);
+        if (claimMatch) {
+          const callId = claimMatch[1]!;
+          const method =
+            callId === 'c_1' ? 'setBill' : callId === 'c_2' ? 'getTotals' : 'ghostMethod';
+          const params = callId === 'c_1' ? { amount: 150 } : {};
+          return new Response(
+            JSON.stringify({
+              claimed: true,
+              call: {
+                id: callId,
+                method,
+                params,
+                leaseExpiresAt: Date.now() + 60_000,
+                expiresAt: Date.now() + 3_600_000,
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        const resMatch = /\/calls\/([^/]+)\/result$/.exec(url);
+        if (resMatch) {
+          postedResults.push({ id: resMatch[1]!, body });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    try {
+      await new Promise((r) => setTimeout(r, 15));
+      // Boot heartbeat before preview answered sends probed: false
+      expect(sessionPosts[0]?.probed).toBe(false);
+
+      // Deliver backlog out of order (`c_2` created later appears first in snapshot array)
+      const nowMs = Date.now();
+      emitCalls!([
+        { id: 'c_2', method: 'getTotals', params: {}, status: 'pending', createdAt: 200, expiresAt: nowMs + 60_000 },
+        { id: 'c_1', method: 'setBill', params: { amount: 150 }, status: 'pending', createdAt: 100, expiresAt: nowMs + 60_000 },
+      ]);
+      await new Promise((r) => setTimeout(r, 25));
+      // Nothing claimed while preview has not answered rpc.list
+      expect(started).toEqual([]);
+
+      // Preview now answers rpc.list -> [] (still mounting app) -> probed: false on first empty probe
+      previewAlive = true;
+      await agent.sendHeartbeat();
+      expect(sessionPosts.at(-1)?.probed).toBe(false);
+      expect(started).toEqual([]);
+
+      // App mounts and registers setBill + getTotals via notifyMethodsChanged
+      liveMethods = SAMPLE_METHODS;
+      agent.notifyMethodsChanged(SAMPLE_METHODS);
+      await new Promise((r) => setTimeout(r, 90));
+
+      // Strict sequential FIFO order (`setBill` completed before `getTotals` started!)
+      expect(maxConcurrent).toBe(1);
+      expect(started).toEqual(['setBill', 'getTotals']);
+      expect(finished).toEqual(['setBill', 'getTotals']);
+      expect(postedResults.find((r) => r.id === 'c_1')?.body.result).toEqual({ bill: 150 });
+      expect(postedResults.find((r) => r.id === 'c_2')?.body.result).toEqual({ bill: 150 });
+      expect(observedTimeoutMs).toBeGreaterThan(50_000);
+      expect(sessionPosts.at(-1)?.probed).toBe(true);
+
+      // Missing method waits for grace window, then fails cleanly with rpc_method_not_found
+      emitCalls!([
+        { id: 'c_ghost', method: 'ghostMethod', params: {}, status: 'pending', createdAt: 300, expiresAt: nowMs + 60_000 },
+      ]);
+      await new Promise((r) => setTimeout(r, 120));
+      const ghostRes = postedResults.find((r) => r.id === 'c_ghost');
+      expect(ghostRes?.body).toMatchObject({
+        ok: false,
+        error: { code: 'rpc_method_not_found' },
+      });
+    } finally {
+      agent.dispose();
+    }
   });
 });

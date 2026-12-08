@@ -41,9 +41,11 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { usePublishChatViewContext } from '@/lib/chat-context-bridge';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
-import { auth, db } from '@/lib/firebase';
-import { retryDeniedListener } from '@/lib/retry-denied-listener';
+import { auth } from '@/lib/firebase';
+import {
+  subscribePendingPrototypeRpcCalls,
+  subscribePrototypeStateEntries,
+} from '@/lib/prototypes/studio-listeners';
 import {
   MediaClientError,
   STUDIO_MUTATION_EVENT,
@@ -84,6 +86,7 @@ import {
   buildStudioPreviewClientScript,
   buildViteReactStarterFiles,
   attachStudioAiHostRelay,
+  attachStudioStateHostBridge,
   createManagedPreviewDriver,
   createPracticePreviewBridge,
   createPrototypeAgentController,
@@ -106,7 +109,6 @@ import {
   shouldPersistPrototypeTurnOutcome,
   turnsToHistoryEntries,
   type ManagedPreviewDriver,
-  type ObservedRpcCallDoc,
   type PracticeJournal,
   type PracticeJournalStorePort,
   type PracticePreviewBridge,
@@ -682,47 +684,7 @@ function PrototypeEditor({
         apiPath,
         bridge: rpcBridge,
         getIdToken: async () => (await auth().currentUser?.getIdToken()) ?? null,
-        subscribeCalls: (onCalls) => {
-          const callsQuery = query(
-            collection(db(), 'prototypes', id, 'rpcCalls'),
-            where('ownerUid', '==', uid),
-          );
-          return retryDeniedListener(
-            (onError) =>
-              onSnapshot(
-                callsQuery,
-                (snapshot) => {
-                  const calls: ObservedRpcCallDoc[] = snapshot.docs.map((doc) => {
-                    const data = doc.data() as Record<string, unknown>;
-                    const rawStatus = data.status;
-                    const status =
-                      rawStatus === 'pending' ||
-                      rawStatus === 'claimed' ||
-                      rawStatus === 'completed' ||
-                      rawStatus === 'error'
-                        ? rawStatus
-                        : 'error';
-                    const rawParams = data.params;
-                    const params =
-                      rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
-                        ? (rawParams as Record<string, unknown>)
-                        : {};
-                    return {
-                      id: doc.id,
-                      method: typeof data.method === 'string' ? data.method : '',
-                      params,
-                      status,
-                      expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : 0,
-                    };
-                  });
-                  onCalls(calls);
-                },
-                onError,
-              ),
-            () => {},
-            { retries: 4, delayMs: 400 },
-          );
-        },
+        subscribeCalls: (onCalls) => subscribePendingPrototypeRpcCalls(id, uid, onCalls),
       });
 
       const handlePageHide = () => {
@@ -736,6 +698,85 @@ function PrototypeEditor({
         window.removeEventListener('beforeunload', handlePageHide);
         agent?.dispose();
         rpcBridge.dispose();
+      };
+    };
+
+    const currentUid = auth().currentUser?.uid;
+    if (currentUid) {
+      attachForUid(currentUid);
+    }
+    const stopAuth = onAuthStateChanged(auth(), (nextUser) => {
+      if (disposed) return;
+      if (nextUser?.uid) {
+        attachForUid(nextUser.uid);
+      } else {
+        detachActive();
+      }
+    });
+
+    return () => {
+      disposed = true;
+      stopAuth();
+      detachActive();
+    };
+  }, [apiPath, id, previewUrl]);
+
+  // Live persistent prototype state listener and postMessage bridge (`window.studio.state`)
+  useEffect(() => {
+    if (!previewUrl) return;
+
+    let activeStop: (() => void) | null = null;
+    let activeUid: string | null = null;
+    let disposed = false;
+
+    const detachActive = () => {
+      if (activeStop) {
+        activeStop();
+        activeStop = null;
+      }
+      activeUid = null;
+    };
+
+    const attachForUid = (uid: string) => {
+      if (disposed || activeUid === uid) return;
+      detachActive();
+      activeUid = uid;
+
+      const bridge = attachStudioStateHostBridge({
+        apiPath,
+        getContentWindow: () => previewIframeRef.current?.contentWindow ?? null,
+        getPreviewOrigin: () => {
+          if (previewOriginRef.current) return previewOriginRef.current;
+          if (!previewUrlRef.current) return null;
+          try {
+            return new URL(previewUrlRef.current, window.location.origin).origin;
+          } catch {
+            return null;
+          }
+        },
+        fetchImpl: async (url, init) => {
+          const token = await auth().currentUser?.getIdToken();
+          if (!token) {
+            return new Response(
+              JSON.stringify({
+                error: { code: 'unauthenticated', message: 'Please sign in to Studio.' },
+              }),
+              { status: 401, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return fetch(url, {
+            ...init,
+            headers: {
+              ...(init.headers as Record<string, string> | undefined),
+              Authorization: `Bearer ${token}`,
+            },
+          });
+        },
+        subscribeEntries: (onEntries) => subscribePrototypeStateEntries(id, uid, onEntries),
+      });
+
+      activeStop = () => {
+        bridge.dispose();
       };
     };
 

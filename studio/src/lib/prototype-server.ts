@@ -65,6 +65,9 @@ import {
   cleanupPrototypeRpcSubcollections,
 } from './prototypes/prototype-rpc-store-server';
 import {
+  cleanupPrototypeStateSubcollection,
+} from './prototypes/prototype-state-store-server';
+import {
   NODE_SQLITE_TEMPLATE_ID,
   VITE_REACT_ENTRY_PORT,
   VITE_REACT_TEMPLATE_ID,
@@ -1335,6 +1338,7 @@ export async function deletePrototype(uid: string, id: string): Promise<void> {
   const turnSnap = await prototypeTurnsCol(id).get();
   await Promise.all(turnSnap.docs.map((doc) => doc.ref.delete().catch(() => {})));
   await cleanupPrototypeRpcSubcollections(id);
+  await cleanupPrototypeStateSubcollection(id);
 
   await adminBucket()
     .deleteFiles({ prefix: `prototypes/${uid}/${id}/` })

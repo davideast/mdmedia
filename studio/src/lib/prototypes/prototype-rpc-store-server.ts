@@ -21,17 +21,23 @@ import { randomUUID } from 'node:crypto';
 import { adminDb } from '../firebase-admin';
 import {
   MAX_PROTOTYPE_RPC_ERROR_MESSAGE_LENGTH,
+  MAX_PROTOTYPE_RPC_QUEUED_CALLS,
   PROTOTYPE_RPC_CALL_TIMEOUT_MS,
+  PROTOTYPE_RPC_CLAIM_LEASE_MS,
+  PROTOTYPE_RPC_DEFAULT_QUEUE_TTL_MS,
+  PROTOTYPE_RPC_RESULT_RETENTION_MS,
   PROTOTYPE_RPC_SESSION_TTL_MS,
   type PrototypeRpcCallRecord,
+  type PrototypeRpcManifestRecord,
   type PrototypeRpcMethodDescriptor,
   type PrototypeRpcSessionRecord,
   validateRpcResult,
 } from './rpc';
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const STALE_CALL_SWEEP_GRACE_MS = 60_000;
 const FIRESTORE_POLL_INTERVAL_MS = 120;
+const RPC_TAB_LOST_MESSAGE =
+  'The browser tab running this RPC call did not finish before its lease expired.';
 
 export class PrototypeRpcStoreError extends Error {
   constructor(
@@ -61,6 +67,16 @@ export type PrototypeRpcResultInput =
   | { ok: true; tabId: string; result: unknown }
   | { ok: false; tabId: string; errorCode: string; errorMessage: string };
 
+export interface UpsertRpcSessionOptions {
+  /**
+   * Set `true` only when the heartbeat carries a live method list obtained from
+   * a successful `rpc.list` probe or a `register()`/`unregister()` event inside
+   * the preview iframe. Un-probed heartbeats refresh presence without wiping the
+   * saved manifest.
+   */
+  probed?: boolean;
+}
+
 export interface PrototypeRpcStorePort {
   /** Refreshes a tab's live RPC heartbeat and advertised method descriptors. */
   upsertSession(
@@ -68,7 +84,17 @@ export interface PrototypeRpcStorePort {
     prototypeId: string,
     tabId: string,
     methods: PrototypeRpcMethodDescriptor[],
+    options?: UpsertRpcSessionOptions,
   ): Promise<PrototypeRpcSessionRecord>;
+
+  /** Returns the persisted last-known probed method manifest, or `null` if never probed. */
+  getMethodManifest(
+    uid: string,
+    prototypeId: string,
+  ): Promise<PrototypeRpcManifestRecord | null>;
+
+  /** Counts unfinished (`pending` / non-expired or `claimed`) calls waiting on a prototype. */
+  countQueuedCalls(uid: string, prototypeId: string): Promise<number>;
 
   /** Removes a tab's session immediately when the page unmounts or closes. */
   removeSession(uid: string, prototypeId: string, tabId: string): Promise<void>;
@@ -120,10 +146,17 @@ export interface PrototypeRpcStorePort {
     signal?: AbortSignal,
   ): Promise<PrototypeRpcCallRecord | null>;
 
-  /** Deletes a completed or expired call document so the collection stays bounded. */
+  /** Deletes a call record if pending/terminal; rejects active running calls with 409. */
+  removeCall(
+    uid: string,
+    prototypeId: string,
+    callId: string,
+  ): Promise<{ previousStatus: PrototypeRpcCallRecord['status'] }>;
+
+  /** Deletes a call document unconditionally (best-effort internal cleanup & tests). */
   deleteCall(uid: string, prototypeId: string, callId: string): Promise<void>;
 
-  /** Lists active call IDs/records for a prototype (primarily diagnostics & tests). */
+  /** Lists calls for a prototype, sorted newest-first, after reconciling expiry/leases. */
   listCalls(uid: string, prototypeId: string): Promise<PrototypeRpcCallRecord[]>;
 }
 
@@ -137,6 +170,13 @@ function assertValidId(value: string, label: string, code: string): string {
 
 function cloneRecord<T>(value: T): T {
   return structuredClone(value);
+}
+
+function methodListsEqual(
+  a: readonly PrototypeRpcMethodDescriptor[],
+  b: readonly PrototypeRpcMethodDescriptor[],
+): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 /**
@@ -154,7 +194,35 @@ export function parseRpcTabId(raw: unknown): string {
 }
 
 export function isTerminalCallStatus(status: PrototypeRpcCallRecord['status']): boolean {
-  return status === 'completed' || status === 'error';
+  return status === 'completed' || status === 'error' || status === 'expired';
+}
+
+function resolveLeaseDeadline(record: Pick<PrototypeRpcCallRecord, 'claimedAt' | 'leaseExpiresAt' | 'updatedAt'>, claimLeaseMs: number): number {
+  if (typeof record.leaseExpiresAt === 'number' && Number.isFinite(record.leaseExpiresAt)) {
+    return record.leaseExpiresAt;
+  }
+  const base = typeof record.claimedAt === 'number' ? record.claimedAt : record.updatedAt;
+  return base + claimLeaseMs;
+}
+
+function reconcileCallState(
+  record: PrototypeRpcCallRecord,
+  at: number,
+  claimLeaseMs: number,
+  retentionMs: number,
+): 'keep' | 'expired' | 'tab_lost' | 'delete' {
+  if (isTerminalCallStatus(record.status)) {
+    const finishedAt =
+      typeof record.completedAt === 'number' ? record.completedAt : record.updatedAt;
+    return finishedAt + retentionMs <= at ? 'delete' : 'keep';
+  }
+  if (record.status === 'pending' && record.expiresAt <= at) {
+    return 'expired';
+  }
+  if (record.status === 'claimed' && resolveLeaseDeadline(record, claimLeaseMs) <= at) {
+    return 'tab_lost';
+  }
+  return 'keep';
 }
 
 /* -------------------------------------------------------------------------- */
@@ -203,19 +271,30 @@ function subscribeCallWaiter(
 export interface InMemoryPrototypeRpcStoreOptions {
   now?: () => number;
   sessionTtlMs?: number;
+  claimLeaseMs?: number;
+  resultRetentionMs?: number;
+  maxQueuedCalls?: number;
 }
 
 export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
   private readonly sessions = new Map<string, Map<string, PrototypeRpcSessionRecord>>();
+  private readonly manifests = new Map<string, PrototypeRpcManifestRecord>();
+  private readonly manifestWrites = new Map<string, number>();
   private readonly calls = new Map<string, Map<string, PrototypeRpcCallRecord>>();
   private readonly waiters = new Map<string, Set<(call: PrototypeRpcCallRecord) => void>>();
   private readonly protoListeners = new Map<string, Set<(call: PrototypeRpcCallRecord) => void>>();
   private readonly now: () => number;
   private readonly sessionTtlMs: number;
+  private readonly claimLeaseMs: number;
+  private readonly resultRetentionMs: number;
+  private readonly maxQueuedCalls: number;
 
   constructor(options: InMemoryPrototypeRpcStoreOptions = {}) {
     this.now = options.now ?? Date.now;
     this.sessionTtlMs = options.sessionTtlMs ?? PROTOTYPE_RPC_SESSION_TTL_MS;
+    this.claimLeaseMs = options.claimLeaseMs ?? PROTOTYPE_RPC_CLAIM_LEASE_MS;
+    this.resultRetentionMs = options.resultRetentionMs ?? PROTOTYPE_RPC_RESULT_RETENTION_MS;
+    this.maxQueuedCalls = options.maxQueuedCalls ?? MAX_PROTOTYPE_RPC_QUEUED_CALLS;
   }
 
   private sessionBucket(prototypeId: string): Map<string, PrototypeRpcSessionRecord> {
@@ -256,8 +335,22 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
     const bucket = this.calls.get(prototypeId);
     if (!bucket) return;
     for (const [id, rec] of bucket.entries()) {
-      if (rec.expiresAt + STALE_CALL_SWEEP_GRACE_MS <= at) {
+      const action = reconcileCallState(rec, at, this.claimLeaseMs, this.resultRetentionMs);
+      if (action === 'delete') {
         bucket.delete(id);
+      } else if (action === 'expired') {
+        rec.status = 'expired';
+        rec.updatedAt = at;
+        rec.completedAt = at;
+        this.emitCall(prototypeId, rec);
+      } else if (action === 'tab_lost') {
+        rec.status = 'error';
+        rec.errorCode = 'rpc_tab_lost';
+        rec.errorMessage = RPC_TAB_LOST_MESSAGE;
+        rec.result = null;
+        rec.updatedAt = at;
+        rec.completedAt = at;
+        this.emitCall(prototypeId, rec);
       }
     }
   }
@@ -267,6 +360,7 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
     prototypeId: string,
     tabId: string,
     methods: PrototypeRpcMethodDescriptor[],
+    options?: UpsertRpcSessionOptions,
   ): Promise<PrototypeRpcSessionRecord> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const tid = parseRpcTabId(tabId);
@@ -276,16 +370,57 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
       if (entry.expiresAt <= at) bucket.delete(key);
     }
     this.pruneExpiredCalls(pid, at);
+    const clonedMethods = cloneRecord(methods);
     const record: PrototypeRpcSessionRecord = {
       prototypeId: pid,
       ownerUid: uid,
       tabId: tid,
-      methods: cloneRecord(methods),
+      methods: clonedMethods,
       updatedAt: at,
       expiresAt: at + this.sessionTtlMs,
     };
     bucket.set(tid, record);
+    if (options?.probed === true) {
+      const existing = this.manifests.get(pid);
+      if (
+        !existing ||
+        existing.ownerUid !== uid ||
+        !methodListsEqual(existing.methods, clonedMethods)
+      ) {
+        this.manifests.set(pid, {
+          prototypeId: pid,
+          ownerUid: uid,
+          methods: cloneRecord(clonedMethods),
+          updatedAt: at,
+        });
+        this.manifestWrites.set(pid, (this.manifestWrites.get(pid) ?? 0) + 1);
+      }
+    }
     return cloneRecord(record);
+  }
+
+  async getMethodManifest(
+    uid: string,
+    prototypeId: string,
+  ): Promise<PrototypeRpcManifestRecord | null> {
+    const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    const existing = this.manifests.get(pid);
+    if (!existing || existing.ownerUid !== uid) return null;
+    return cloneRecord(existing);
+  }
+
+  async countQueuedCalls(uid: string, prototypeId: string): Promise<number> {
+    const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    const at = this.now();
+    this.pruneExpiredCalls(pid, at);
+    const bucket = this.calls.get(pid);
+    if (!bucket) return 0;
+    let count = 0;
+    for (const call of bucket.values()) {
+      if (call.ownerUid !== uid) continue;
+      if (call.status === 'pending' || call.status === 'claimed') count += 1;
+    }
+    return count;
   }
 
   async removeSession(uid: string, prototypeId: string, tabId: string): Promise<void> {
@@ -334,11 +469,25 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
     prototypeId: string,
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = PROTOTYPE_RPC_CALL_TIMEOUT_MS,
+    ttlMs = PROTOTYPE_RPC_DEFAULT_QUEUE_TTL_MS,
   ): Promise<PrototypeRpcCallRecord> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const at = this.now();
     this.pruneExpiredCalls(pid, at);
+    const bucket = this.callBucket(pid);
+    let activeCount = 0;
+    for (const existing of bucket.values()) {
+      if (existing.ownerUid === uid && (existing.status === 'pending' || existing.status === 'claimed')) {
+        activeCount += 1;
+      }
+    }
+    if (activeCount >= this.maxQueuedCalls) {
+      throw new PrototypeRpcStoreError(
+        429,
+        'rpc_queue_full',
+        `RPC queue is full (${this.maxQueuedCalls} unfinished calls). Wait for queued calls to finish or delete them before enqueueing more.`,
+      );
+    }
     const id = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
     const record: PrototypeRpcCallRecord = {
       id,
@@ -349,14 +498,16 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
       status: 'pending',
       claimedBy: null,
       claimedAt: null,
+      leaseExpiresAt: null,
       result: null,
       errorCode: null,
       errorMessage: null,
       createdAt: at,
       updatedAt: at,
-      expiresAt: at + Math.max(1, timeoutMs),
+      completedAt: null,
+      expiresAt: at + Math.max(1, ttlMs),
     };
-    this.callBucket(pid).set(id, record);
+    bucket.set(id, record);
     this.emitCall(pid, record);
     return cloneRecord(record);
   }
@@ -375,11 +526,29 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
       throw new PrototypeRpcStoreError(404, 'rpc_call_not_found', 'RPC call not found.');
     }
     const at = this.now();
-    if (isTerminalCallStatus(existing.status)) {
+    if (existing.status === 'pending' && existing.expiresAt <= at) {
+      existing.status = 'expired';
+      existing.updatedAt = at;
+      existing.completedAt = at;
+      this.emitCall(pid, existing);
+      return { claimed: false, reason: 'expired', status: existing.status };
+    }
+    if (existing.status === 'claimed' && resolveLeaseDeadline(existing, this.claimLeaseMs) <= at) {
+      existing.status = 'error';
+      existing.errorCode = 'rpc_tab_lost';
+      existing.errorMessage = RPC_TAB_LOST_MESSAGE;
+      existing.result = null;
+      existing.updatedAt = at;
+      existing.completedAt = at;
+      this.emitCall(pid, existing);
       return { claimed: false, reason: 'completed', status: existing.status };
     }
-    if (existing.expiresAt <= at) {
-      return { claimed: false, reason: 'expired', status: existing.status };
+    if (isTerminalCallStatus(existing.status)) {
+      return {
+        claimed: false,
+        reason: existing.status === 'expired' ? 'expired' : 'completed',
+        status: existing.status,
+      };
     }
     if (existing.status !== 'pending') {
       return { claimed: false, reason: 'already_claimed', status: existing.status };
@@ -387,6 +556,7 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
     existing.status = 'claimed';
     existing.claimedBy = tid;
     existing.claimedAt = at;
+    existing.leaseExpiresAt = at + this.claimLeaseMs;
     existing.updatedAt = at;
     this.emitCall(pid, existing);
     return { claimed: true, call: cloneRecord(existing) };
@@ -405,6 +575,7 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
     if (!existing || existing.ownerUid !== uid) {
       throw new PrototypeRpcStoreError(404, 'rpc_call_not_found', 'RPC call not found.');
     }
+    const at = this.now();
     if (isTerminalCallStatus(existing.status)) {
       throw new PrototypeRpcStoreError(
         409,
@@ -419,7 +590,20 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
         'Claim the RPC call with this tab before posting a result.',
       );
     }
-    const at = this.now();
+    if (resolveLeaseDeadline(existing, this.claimLeaseMs) <= at) {
+      existing.status = 'error';
+      existing.result = null;
+      existing.errorCode = 'rpc_tab_lost';
+      existing.errorMessage = RPC_TAB_LOST_MESSAGE;
+      existing.updatedAt = at;
+      existing.completedAt = at;
+      this.emitCall(pid, existing);
+      throw new PrototypeRpcStoreError(
+        410,
+        'rpc_call_expired',
+        'The claim lease for this RPC call has expired.',
+      );
+    }
     if (input.ok) {
       const safeResult = validateRpcResult(input.result);
       existing.status = 'completed';
@@ -427,6 +611,7 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
       existing.errorCode = null;
       existing.errorMessage = null;
       existing.updatedAt = at;
+      existing.completedAt = at;
     } else {
       existing.status = 'error';
       existing.result = null;
@@ -435,6 +620,7 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
         input.errorMessage.trim().slice(0, MAX_PROTOTYPE_RPC_ERROR_MESSAGE_LENGTH) ||
         'RPC handler threw an error.';
       existing.updatedAt = at;
+      existing.completedAt = at;
     }
     this.emitCall(pid, existing);
     return cloneRecord(existing);
@@ -447,6 +633,7 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
   ): Promise<PrototypeRpcCallRecord | null> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const cid = assertValidId(callId, 'callId', 'rpc_call_not_found');
+    this.pruneExpiredCalls(pid, this.now());
     const rec = this.calls.get(pid)?.get(cid);
     if (!rec || rec.ownerUid !== uid) return null;
     return cloneRecord(rec);
@@ -461,6 +648,7 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
   ): Promise<PrototypeRpcCallRecord | null> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const cid = assertValidId(callId, 'callId', 'rpc_call_not_found');
+    this.pruneExpiredCalls(pid, this.now());
     const current = this.calls.get(pid)?.get(cid);
     if (current && current.ownerUid === uid && isTerminalCallStatus(current.status)) {
       return cloneRecord(current);
@@ -504,6 +692,31 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
     });
   }
 
+  async removeCall(
+    uid: string,
+    prototypeId: string,
+    callId: string,
+  ): Promise<{ previousStatus: PrototypeRpcCallRecord['status'] }> {
+    const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    const cid = assertValidId(callId, 'callId', 'rpc_call_not_found');
+    this.pruneExpiredCalls(pid, this.now());
+    const bucket = this.calls.get(pid);
+    const existing = bucket?.get(cid);
+    if (!existing || existing.ownerUid !== uid) {
+      throw new PrototypeRpcStoreError(404, 'rpc_call_not_found', 'RPC call not found.');
+    }
+    if (existing.status === 'claimed') {
+      throw new PrototypeRpcStoreError(
+        409,
+        'rpc_call_in_flight',
+        'Cannot cancel an RPC call while a tab holds an active claim on it.',
+      );
+    }
+    const previousStatus = existing.status;
+    bucket!.delete(cid);
+    return { previousStatus };
+  }
+
   async deleteCall(uid: string, prototypeId: string, callId: string): Promise<void> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const cid = assertValidId(callId, 'callId', 'rpc_call_not_found');
@@ -516,10 +729,12 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
 
   async listCalls(uid: string, prototypeId: string): Promise<PrototypeRpcCallRecord[]> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    this.pruneExpiredCalls(pid, this.now());
     const bucket = this.calls.get(pid);
     if (!bucket) return [];
     return [...bucket.values()]
       .filter((r) => r.ownerUid === uid)
+      .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
       .map((r) => cloneRecord(r));
   }
 
@@ -568,6 +783,10 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
   sessionCount(prototypeId: string): number {
     return this.sessions.get(prototypeId)?.size ?? 0;
   }
+
+  manifestWriteCount(prototypeId: string): number {
+    return this.manifestWrites.get(prototypeId) ?? 0;
+  }
 }
 
 export function createInMemoryPrototypeRpcStore(
@@ -588,29 +807,115 @@ function callsCol(prototypeId: string) {
   return adminDb().collection(`prototypes/${prototypeId}/rpcCalls`);
 }
 
+function manifestDoc(prototypeId: string) {
+  return adminDb().collection(`prototypes/${prototypeId}/rpcManifest`).doc('current');
+}
+
 export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
   private readonly sessionTtlMs: number;
+  private readonly claimLeaseMs: number;
+  private readonly resultRetentionMs: number;
+  private readonly maxQueuedCalls: number;
   private readonly now: () => number;
 
-  constructor(options: { sessionTtlMs?: number; now?: () => number } = {}) {
+  constructor(
+    options: {
+      sessionTtlMs?: number;
+      claimLeaseMs?: number;
+      resultRetentionMs?: number;
+      maxQueuedCalls?: number;
+      now?: () => number;
+    } = {},
+  ) {
     this.sessionTtlMs = options.sessionTtlMs ?? PROTOTYPE_RPC_SESSION_TTL_MS;
+    this.claimLeaseMs = options.claimLeaseMs ?? PROTOTYPE_RPC_CLAIM_LEASE_MS;
+    this.resultRetentionMs = options.resultRetentionMs ?? PROTOTYPE_RPC_RESULT_RETENTION_MS;
+    this.maxQueuedCalls = options.maxQueuedCalls ?? MAX_PROTOTYPE_RPC_QUEUED_CALLS;
     this.now = options.now ?? Date.now;
   }
 
+  private decodeStoredCall(raw: unknown): PrototypeRpcCallRecord | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const data = raw as PrototypeRpcCallRecord & { resultJson?: string | null };
+    const out: PrototypeRpcCallRecord = cloneRecord(data);
+    delete (out as { resultJson?: unknown }).resultJson;
+    if (out.status === 'completed' && typeof data.resultJson === 'string') {
+      try {
+        out.result = JSON.parse(data.resultJson);
+      } catch {
+        out.result = data.result ?? null;
+      }
+    }
+    return out;
+  }
+
+  private async reconcileAllCalls(
+    uid: string | null,
+    prototypeId: string,
+    at: number,
+  ): Promise<PrototypeRpcCallRecord[]> {
+    const snap =
+      uid !== null
+        ? await callsCol(prototypeId).where('ownerUid', '==', uid).get()
+        : await callsCol(prototypeId).get();
+    const kept: PrototypeRpcCallRecord[] = [];
+    const writes: Promise<unknown>[] = [];
+
+    for (const doc of snap.docs) {
+      const rec = this.decodeStoredCall(doc.data());
+      if (!rec) continue;
+      if (uid !== null && rec.ownerUid !== uid) continue;
+      const action = reconcileCallState(rec, at, this.claimLeaseMs, this.resultRetentionMs);
+      if (action === 'delete') {
+        writes.push(doc.ref.delete().catch(() => {}));
+        continue;
+      }
+      if (action === 'expired') {
+        const next: PrototypeRpcCallRecord = {
+          ...rec,
+          status: 'expired',
+          updatedAt: at,
+          completedAt: at,
+        };
+        writes.push(
+          doc.ref
+            .set(next)
+            .then(() => notifyCallWaiters(prototypeId, next))
+            .catch(() => {}),
+        );
+        kept.push(next);
+        continue;
+      }
+      if (action === 'tab_lost') {
+        const next: PrototypeRpcCallRecord = {
+          ...rec,
+          status: 'error',
+          errorCode: 'rpc_tab_lost',
+          errorMessage: RPC_TAB_LOST_MESSAGE,
+          result: null,
+          updatedAt: at,
+          completedAt: at,
+        };
+        writes.push(
+          doc.ref
+            .set(next)
+            .then(() => notifyCallWaiters(prototypeId, next))
+            .catch(() => {}),
+        );
+        kept.push(next);
+        continue;
+      }
+      kept.push(rec);
+    }
+
+    if (writes.length > 0) {
+      await Promise.all(writes);
+    }
+    return kept;
+  }
+
   private pruneExpiredCalls(prototypeId: string, at: number): void {
-    void callsCol(prototypeId)
-      .get()
-      .then((snap) => {
-        const stale = snap.docs.filter((doc) => {
-          const data = doc.data() as Partial<PrototypeRpcCallRecord> | undefined;
-          return (
-            typeof data?.expiresAt === 'number' &&
-            data.expiresAt + STALE_CALL_SWEEP_GRACE_MS <= at
-          );
-        });
-        return Promise.all(stale.map((d) => d.ref.delete().catch(() => {})));
-      })
-      .catch(() => {});
+    void this.reconcileAllCalls(null, prototypeId, at).catch(() => {});
   }
 
   async upsertSession(
@@ -618,21 +923,66 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
     prototypeId: string,
     tabId: string,
     methods: PrototypeRpcMethodDescriptor[],
+    options?: UpsertRpcSessionOptions,
   ): Promise<PrototypeRpcSessionRecord> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const tid = parseRpcTabId(tabId);
     const at = this.now();
+    const clonedMethods = cloneRecord(methods);
     const record: PrototypeRpcSessionRecord = {
       prototypeId: pid,
       ownerUid: uid,
       tabId: tid,
-      methods: cloneRecord(methods),
+      methods: clonedMethods,
       updatedAt: at,
       expiresAt: at + this.sessionTtlMs,
     };
     await sessionsCol(pid).doc(tid).set(record);
+    if (options?.probed === true) {
+      const mRef = manifestDoc(pid);
+      const mSnap = await mRef.get();
+      const existing = mSnap.data() as Partial<PrototypeRpcManifestRecord> | undefined;
+      const existingMethods = Array.isArray(existing?.methods) ? existing.methods : null;
+      const unchanged =
+        mSnap.exists &&
+        existing?.ownerUid === uid &&
+        existingMethods !== null &&
+        methodListsEqual(existingMethods, clonedMethods);
+      if (!unchanged) {
+        const nextManifest: PrototypeRpcManifestRecord = {
+          prototypeId: pid,
+          ownerUid: uid,
+          methods: cloneRecord(clonedMethods),
+          updatedAt: at,
+        };
+        await mRef.set(nextManifest);
+      }
+    }
     this.pruneExpiredCalls(pid, at);
     return record;
+  }
+
+  async getMethodManifest(
+    uid: string,
+    prototypeId: string,
+  ): Promise<PrototypeRpcManifestRecord | null> {
+    const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    const snap = await manifestDoc(pid).get();
+    const data = snap.data() as Partial<PrototypeRpcManifestRecord> | undefined;
+    if (!snap.exists || !data || data.ownerUid !== uid) return null;
+    return {
+      prototypeId: pid,
+      ownerUid: uid,
+      methods: Array.isArray(data.methods) ? cloneRecord(data.methods) : [],
+      updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : 0,
+    };
+  }
+
+  async countQueuedCalls(uid: string, prototypeId: string): Promise<number> {
+    const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    const at = this.now();
+    const calls = await this.reconcileAllCalls(uid, pid, at);
+    return calls.filter((c) => c.status === 'pending' || c.status === 'claimed').length;
   }
 
   async removeSession(uid: string, prototypeId: string, tabId: string): Promise<void> {
@@ -690,10 +1040,21 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
     prototypeId: string,
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = PROTOTYPE_RPC_CALL_TIMEOUT_MS,
+    ttlMs = PROTOTYPE_RPC_DEFAULT_QUEUE_TTL_MS,
   ): Promise<PrototypeRpcCallRecord> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const at = this.now();
+    const calls = await this.reconcileAllCalls(uid, pid, at);
+    const activeCount = calls.filter(
+      (c) => c.status === 'pending' || c.status === 'claimed',
+    ).length;
+    if (activeCount >= this.maxQueuedCalls) {
+      throw new PrototypeRpcStoreError(
+        429,
+        'rpc_queue_full',
+        `RPC queue is full (${this.maxQueuedCalls} unfinished calls). Wait for queued calls to finish or delete them before enqueueing more.`,
+      );
+    }
     const id = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
     const record: PrototypeRpcCallRecord = {
       id,
@@ -704,15 +1065,16 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
       status: 'pending',
       claimedBy: null,
       claimedAt: null,
+      leaseExpiresAt: null,
       result: null,
       errorCode: null,
       errorMessage: null,
       createdAt: at,
       updatedAt: at,
-      expiresAt: at + Math.max(1, timeoutMs),
+      completedAt: null,
+      expiresAt: at + Math.max(1, ttlMs),
     };
     await callsCol(pid).doc(id).set(record);
-    this.pruneExpiredCalls(pid, at);
     return cloneRecord(record);
   }
 
@@ -727,18 +1089,45 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
     const tid = parseRpcTabId(tabId);
     const ref = callsCol(pid).doc(cid);
 
-    return adminDb().runTransaction(async (tx) => {
+    let notified: PrototypeRpcCallRecord | null = null;
+    const outcome = await adminDb().runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      const existing = snap.data() as PrototypeRpcCallRecord | undefined;
+      const existing = this.decodeStoredCall(snap.data());
       if (!snap.exists || !existing || existing.ownerUid !== uid) {
         throw new PrototypeRpcStoreError(404, 'rpc_call_not_found', 'RPC call not found.');
       }
       const at = this.now();
-      if (isTerminalCallStatus(existing.status)) {
-        return { claimed: false as const, reason: 'completed' as const, status: existing.status };
+      if (existing.status === 'pending' && existing.expiresAt <= at) {
+        const expired: PrototypeRpcCallRecord = {
+          ...existing,
+          status: 'expired',
+          updatedAt: at,
+          completedAt: at,
+        };
+        tx.set(ref, expired);
+        notified = expired;
+        return { claimed: false as const, reason: 'expired' as const, status: 'expired' };
       }
-      if (existing.expiresAt <= at) {
-        return { claimed: false as const, reason: 'expired' as const, status: existing.status };
+      if (existing.status === 'claimed' && resolveLeaseDeadline(existing, this.claimLeaseMs) <= at) {
+        const lost: PrototypeRpcCallRecord = {
+          ...existing,
+          status: 'error',
+          errorCode: 'rpc_tab_lost',
+          errorMessage: RPC_TAB_LOST_MESSAGE,
+          result: null,
+          updatedAt: at,
+          completedAt: at,
+        };
+        tx.set(ref, lost);
+        notified = lost;
+        return { claimed: false as const, reason: 'completed' as const, status: 'error' };
+      }
+      if (isTerminalCallStatus(existing.status)) {
+        return {
+          claimed: false as const,
+          reason: existing.status === 'expired' ? ('expired' as const) : ('completed' as const),
+          status: existing.status,
+        };
       }
       if (existing.status !== 'pending') {
         return {
@@ -752,11 +1141,14 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
         status: 'claimed',
         claimedBy: tid,
         claimedAt: at,
+        leaseExpiresAt: at + this.claimLeaseMs,
         updatedAt: at,
       };
       tx.set(ref, updated);
       return { claimed: true as const, call: cloneRecord(updated) };
     });
+    if (notified) notifyCallWaiters(pid, notified);
+    return outcome;
   }
 
   async completeCall(
@@ -771,10 +1163,11 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
     const ref = callsCol(pid).doc(cid);
 
     const safeResult = input.ok ? validateRpcResult(input.result) : null;
+    let lostRecord: PrototypeRpcCallRecord | null = null;
 
     const updated = await adminDb().runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      const existing = snap.data() as PrototypeRpcCallRecord | undefined;
+      const existing = this.decodeStoredCall(snap.data());
       if (!snap.exists || !existing || existing.ownerUid !== uid) {
         throw new PrototypeRpcStoreError(404, 'rpc_call_not_found', 'RPC call not found.');
       }
@@ -793,6 +1186,19 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
         );
       }
       const at = this.now();
+      if (resolveLeaseDeadline(existing, this.claimLeaseMs) <= at) {
+        lostRecord = {
+          ...existing,
+          status: 'error',
+          result: null,
+          errorCode: 'rpc_tab_lost',
+          errorMessage: RPC_TAB_LOST_MESSAGE,
+          updatedAt: at,
+          completedAt: at,
+        };
+        tx.set(ref, lostRecord);
+        return null;
+      }
       const next: PrototypeRpcCallRecord = input.ok
         ? {
             ...existing,
@@ -801,6 +1207,7 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
             errorCode: null,
             errorMessage: null,
             updatedAt: at,
+            completedAt: at,
           }
         : {
             ...existing,
@@ -811,13 +1218,27 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
               input.errorMessage.trim().slice(0, MAX_PROTOTYPE_RPC_ERROR_MESSAGE_LENGTH) ||
               'RPC handler threw an error.',
             updatedAt: at,
+            completedAt: at,
           };
-      tx.set(ref, next);
+      // Store result as JSON string so arbitrary valid JSON (including nested arrays) stays Firestore-safe.
+      const toStore = input.ok
+        ? { ...next, result: null, resultJson: JSON.stringify(safeResult) }
+        : { ...next, resultJson: null };
+      tx.set(ref, toStore);
       return next;
     });
 
-    notifyCallWaiters(pid, updated);
-    return cloneRecord(updated);
+    if (lostRecord) {
+      notifyCallWaiters(pid, lostRecord);
+      throw new PrototypeRpcStoreError(
+        410,
+        'rpc_call_expired',
+        'The claim lease for this RPC call has expired.',
+      );
+    }
+
+    notifyCallWaiters(pid, updated!);
+    return cloneRecord(updated!);
   }
 
   async getCall(
@@ -827,10 +1248,42 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
   ): Promise<PrototypeRpcCallRecord | null> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const cid = assertValidId(callId, 'callId', 'rpc_call_not_found');
-    const snap = await callsCol(pid).doc(cid).get();
-    const data = snap.data() as PrototypeRpcCallRecord | undefined;
-    if (!snap.exists || !data || data.ownerUid !== uid) return null;
-    return cloneRecord(data);
+    const ref = callsCol(pid).doc(cid);
+    const snap = await ref.get();
+    const rec = this.decodeStoredCall(snap.data());
+    if (!snap.exists || !rec || rec.ownerUid !== uid) return null;
+    const at = this.now();
+    const action = reconcileCallState(rec, at, this.claimLeaseMs, this.resultRetentionMs);
+    if (action === 'delete') {
+      await ref.delete().catch(() => {});
+      return null;
+    }
+    if (action === 'expired') {
+      const next: PrototypeRpcCallRecord = {
+        ...rec,
+        status: 'expired',
+        updatedAt: at,
+        completedAt: at,
+      };
+      await ref.set(next).catch(() => {});
+      notifyCallWaiters(pid, next);
+      return cloneRecord(next);
+    }
+    if (action === 'tab_lost') {
+      const next: PrototypeRpcCallRecord = {
+        ...rec,
+        status: 'error',
+        errorCode: 'rpc_tab_lost',
+        errorMessage: RPC_TAB_LOST_MESSAGE,
+        result: null,
+        updatedAt: at,
+        completedAt: at,
+      };
+      await ref.set(next).catch(() => {});
+      notifyCallWaiters(pid, next);
+      return cloneRecord(next);
+    }
+    return cloneRecord(rec);
   }
 
   async waitForCallOutcome(
@@ -895,6 +1348,37 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
     });
   }
 
+  async removeCall(
+    uid: string,
+    prototypeId: string,
+    callId: string,
+  ): Promise<{ previousStatus: PrototypeRpcCallRecord['status'] }> {
+    const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    const cid = assertValidId(callId, 'callId', 'rpc_call_not_found');
+    const ref = callsCol(pid).doc(cid);
+
+    return adminDb().runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const existing = this.decodeStoredCall(snap.data());
+      if (!snap.exists || !existing || existing.ownerUid !== uid) {
+        throw new PrototypeRpcStoreError(404, 'rpc_call_not_found', 'RPC call not found.');
+      }
+      const at = this.now();
+      const action = reconcileCallState(existing, at, this.claimLeaseMs, this.resultRetentionMs);
+      if (existing.status === 'claimed' && action === 'keep') {
+        throw new PrototypeRpcStoreError(
+          409,
+          'rpc_call_in_flight',
+          'Cannot cancel an RPC call while a tab holds an active claim on it.',
+        );
+      }
+      tx.delete(ref);
+      const previousStatus =
+        action === 'expired' ? 'expired' : action === 'tab_lost' ? 'error' : existing.status;
+      return { previousStatus };
+    });
+  }
+
   async deleteCall(uid: string, prototypeId: string, callId: string): Promise<void> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const cid = assertValidId(callId, 'callId', 'rpc_call_not_found');
@@ -908,10 +1392,9 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
 
   async listCalls(uid: string, prototypeId: string): Promise<PrototypeRpcCallRecord[]> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
-    const snap = await callsCol(pid).where('ownerUid', '==', uid).get();
-    return snap.docs
-      .map((d) => d.data() as PrototypeRpcCallRecord)
-      .filter((r) => r && r.ownerUid === uid);
+    const calls = await this.reconcileAllCalls(uid, pid, this.now());
+    calls.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+    return calls.map((r) => cloneRecord(r));
   }
 }
 
@@ -939,6 +1422,56 @@ export function setPrototypeRpcCallTimeoutMsForTests(timeoutMs: number | null): 
   testRpcCallTimeoutMsOverride = timeoutMs;
 }
 
+export function serializeRpcCallSummary(record: PrototypeRpcCallRecord) {
+  return {
+    callId: record.id,
+    id: record.id,
+    prototypeId: record.prototypeId,
+    method: record.method,
+    status: record.status,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    claimedBy: record.claimedBy ?? null,
+    claimedAt: record.claimedAt ?? null,
+    leaseExpiresAt: record.leaseExpiresAt ?? null,
+    completedAt: record.completedAt ?? null,
+    expiresAt: record.expiresAt,
+    hasResult: record.status === 'completed',
+    errorCode: record.status === 'error' ? (record.errorCode ?? 'rpc_handler_error') : null,
+    errorMessage: record.status === 'error' ? (record.errorMessage ?? null) : null,
+  };
+}
+
+export function serializeRpcCallDetail(record: PrototypeRpcCallRecord) {
+  const base = {
+    callId: record.id,
+    id: record.id,
+    prototypeId: record.prototypeId,
+    method: record.method,
+    status: record.status,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    claimedBy: record.claimedBy ?? null,
+    claimedAt: record.claimedAt ?? null,
+    leaseExpiresAt: record.leaseExpiresAt ?? null,
+    completedAt: record.completedAt ?? null,
+    expiresAt: record.expiresAt,
+  };
+  if (record.status === 'completed') {
+    return { ...base, result: record.result ?? null };
+  }
+  if (record.status === 'error') {
+    return {
+      ...base,
+      error: {
+        code: record.errorCode || 'rpc_handler_error',
+        message: record.errorMessage || 'Prototype RPC handler failed.',
+      },
+    };
+  }
+  return base;
+}
+
 export async function cleanupPrototypeRpcSubcollections(prototypeId: string): Promise<void> {
   try {
     const [sessionSnap, callSnap] = await Promise.all([
@@ -948,6 +1481,7 @@ export async function cleanupPrototypeRpcSubcollections(prototypeId: string): Pr
     await Promise.all([
       ...sessionSnap.docs.map((doc) => doc.ref.delete().catch(() => {})),
       ...callSnap.docs.map((doc) => doc.ref.delete().catch(() => {})),
+      manifestDoc(prototypeId).delete().catch(() => {}),
     ]);
   } catch {
     // Best-effort cleanup on prototype deletion
