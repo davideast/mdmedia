@@ -97,6 +97,11 @@ export const POST = (request: Request, context: Context) =>
       requestedModel = body.model;
     }
 
+    if (body.autoModel !== undefined && typeof body.autoModel !== 'boolean') {
+      return apiError(400, 'invalid_chat_model', '`autoModel` must be true or false.');
+    }
+    const autoModel = body.autoModel === true;
+
     let requestedEffort: ChatEffortLevel | undefined;
     if (body.effort !== undefined && body.effort !== null) {
       if (!isChatEffortLevel(body.effort)) {
@@ -125,6 +130,7 @@ export const POST = (request: Request, context: Context) =>
       slashCommand,
       ...(references ? { references } : {}),
       ...(requestedModel ? { model: requestedModel } : {}),
+      ...(autoModel ? { autoModel: true } : {}),
       ...(requestedEffort ? { effort: requestedEffort } : {}),
       origin: apiOrigin(request),
       signal: request.signal,

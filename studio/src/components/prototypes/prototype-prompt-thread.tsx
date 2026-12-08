@@ -31,12 +31,14 @@ import {
 import { ChatReferenceChip } from '@/components/chat/chat-reference-chip';
 import { ChatReferencePopover } from '@/components/chat/chat-reference-popover';
 import { ChatSlashPopover } from '@/components/chat/chat-slash-popover';
+import { AutoModelNote } from '@/components/chat/chat-routing-note';
+import { stripEmptyCodeFences } from '@/lib/prototypes/artifact-stream-parser';
+import { ChatUserMessage } from '@/components/chat/chat-user-message';
 import { ChatThoughtDisclosure } from '@/components/chat/chat-thought-disclosure';
 import { useOptionalChat } from '@/components/chat/chat-provider';
 import { useChatMessageNarration } from '@/components/chat/use-chat-message-narration';
 import { useStudioReferencePicker } from '@/components/chat/use-studio-reference-picker';
 import { usePrototypeChatMeta } from '@/components/shell/prototype-chat-slot';
-import { tokenizeUserTextWithReferences } from '@/lib/chat/references';
 import {
   extractLeadingPrototypeSlashCommand,
   filterPrototypeSlashCommands,
@@ -67,6 +69,8 @@ export interface ActivePrototypeRunState {
   existingTurnId?: string | null;
   startedAt?: number;
   executionMode?: PrototypeResolvedExecutionMode;
+  /** The model Auto model picked for this run; null when the model was picked by hand. */
+  autoRoutedModel?: string | null;
   userPrompt: string;
   references?: ChatEntityReference[];
   slashCommand?: SlashCommandId | null;
@@ -104,8 +108,10 @@ export interface PrototypePromptThreadProps {
   model: ChatModelName;
   effort: ChatEffortLevel;
   defaultDriveMode?: boolean;
+  autoModel?: boolean;
   onModelChange: (next: ChatModelName) => void;
   onEffortChange: (next: ChatEffortLevel) => void;
+  onAutoModelChange?: (next: boolean) => void;
   onSendPrompt: (prompt: string, options?: SendPrototypePromptOptions) => void;
   onStopRun: () => void;
   onRestoreTurn: (turn: PrototypeTurnRecord) => void;
@@ -397,59 +403,6 @@ function ToolActivityList({
   );
 }
 
-function PrototypeUserBubble({
-  turnKey,
-  text,
-  references,
-  slashCommand,
-  onOpenRoute,
-}: {
-  turnKey: string;
-  text: string;
-  references?: readonly ChatEntityReference[];
-  slashCommand?: SlashCommandId | null;
-  onOpenRoute?: (href: string) => void;
-}): JSX.Element {
-  const tokenizedUser = tokenizeUserTextWithReferences(text, references);
-
-  return (
-    <div className="flex max-w-[88%] flex-col gap-1.5 self-end rounded-2xl bg-[var(--surface-inset)] px-3.5 py-2 text-[13.5px] leading-relaxed text-foreground">
-      {tokenizedUser.unmatchedReferences.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {tokenizedUser.unmatchedReferences.map((ref) => (
-            <ChatReferenceChip
-              key={`${turnKey}_extra_${ref.uri}`}
-              reference={ref}
-              onOpenRoute={onOpenRoute}
-            />
-          ))}
-        </div>
-      ) : null}
-
-      {slashCommand || tokenizedUser.segments.length > 0 ? (
-        <div className="flex flex-wrap items-baseline gap-1.5 whitespace-pre-wrap [overflow-wrap:anywhere]">
-          {slashCommand ? (
-            <span className="t-mono inline-flex items-center rounded border border-border bg-[var(--surface-card)] px-1.5 py-0.5 text-xs text-foreground">
-              {`/${slashCommand}`}
-            </span>
-          ) : null}
-          {tokenizedUser.segments.map((seg, segIdx) =>
-            seg.kind === 'reference' ? (
-              <ChatReferenceChip
-                key={`${turnKey}_ref_${segIdx}_${seg.reference.uri}`}
-                reference={seg.reference}
-                onOpenRoute={onOpenRoute}
-              />
-            ) : (
-              <span key={`${turnKey}_txt_${segIdx}`}>{seg.text}</span>
-            ),
-          )}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 function ActiveRunBody({
   run,
   onOpenRoute,
@@ -511,6 +464,7 @@ function ActiveRunBody({
         : null
     : null;
 
+  const liveAssistantText = stripEmptyCodeFences(run.assistantText);
   const liveParts = run.resultParts
     ? visibleStreamingResultParts(run.resultParts, run.assistantText)
     : [];
@@ -538,8 +492,8 @@ function ActiveRunBody({
         onInspectFile={onInspectFile}
       />
 
-      {run.assistantText ? (
-        <ChatMarkdown markdown={run.assistantText} onOpenRoute={onOpenRoute} />
+      {liveAssistantText ? (
+        <ChatMarkdown markdown={liveAssistantText} onOpenRoute={onOpenRoute} />
       ) : interimStatusLabel ? (
         <div role="status" className="flex items-center gap-2 text-xs text-ink-muted">
           <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-foreground/70" />
@@ -562,6 +516,8 @@ function ActiveRunBody({
           {run.errorMessage}
         </p>
       ) : null}
+
+      <AutoModelNote autoModel={Boolean(run.autoRoutedModel)} model={run.autoRoutedModel} />
     </div>
   );
 }
@@ -579,6 +535,8 @@ export function PrototypePromptThread({
   model,
   effort,
   defaultDriveMode = false,
+  autoModel,
+  onAutoModelChange,
   onModelChange,
   onEffortChange,
   onSendPrompt,
@@ -840,14 +798,23 @@ export function PrototypePromptThread({
                   ? orderChatResultParts(turn.resultParts)
                   : [];
 
+              const assistantText = stripEmptyCodeFences(turn.assistantText);
+
               return (
                 <article key={turn.id} className="flex min-w-0 flex-col gap-2.5">
-                  <PrototypeUserBubble
-                    turnKey={turn.id}
+                  <ChatUserMessage
+                    messageKey={turn.id}
                     text={turn.userPrompt}
                     references={turn.references}
                     slashCommand={turn.slashCommand}
                     onOpenRoute={onOpenRoute}
+                    actions={{
+                      messageId: `${turn.id}:user`,
+                      isCopied: copiedTurnId === `${turn.id}:user`,
+                      isNarrating: messageNarration.isMessagePlaying(`${turn.id}:user`),
+                      onCopy: handleCopyMessage,
+                      onToggleNarrate: messageNarration.toggleMessage,
+                    }}
                   />
 
                   {streamingThisTurn && activeRun ? (
@@ -890,15 +857,15 @@ export function PrototypePromptThread({
                         onInspectFile={onInspectFile}
                       />
 
-                      {turn.assistantText ? (
+                      {assistantText ? (
                         <ChatAssistantMessageTextBlock
                           messageId={turn.id}
-                          text={turn.assistantText}
+                          text={assistantText}
                           isCopied={copiedTurnId === turn.id}
                           isNarrating={messageNarration.isMessagePlaying(turn.id)}
                           narration={messageNarration.getNarrationForMessage(
                             turn.id,
-                            turn.assistantText,
+                            assistantText,
                           )}
                           onCopy={handleCopyMessage}
                           onToggleNarrate={messageNarration.toggleMessage}
@@ -926,6 +893,8 @@ export function PrototypePromptThread({
                         </p>
                       ) : null}
 
+                      <AutoModelNote autoModel={turn.autoModel} model={turn.model} />
+
                       {turn.checkpointId ? (
                         <div className="flex items-center gap-2">
                           <button
@@ -950,8 +919,8 @@ export function PrototypePromptThread({
 
             {standaloneActiveRun ? (
               <article className="flex min-w-0 flex-col gap-2.5">
-                <PrototypeUserBubble
-                  turnKey="active_run"
+                <ChatUserMessage
+                  messageKey="active_run"
                   text={standaloneActiveRun.userPrompt}
                   references={standaloneActiveRun.references}
                   slashCommand={standaloneActiveRun.slashCommand}
@@ -971,9 +940,7 @@ export function PrototypePromptThread({
 
             {queuedPrompt && !isRunning ? (
               <article className="flex min-w-0 flex-col gap-2">
-                <div className="self-end rounded-2xl bg-[var(--surface-inset)] px-3.5 py-2 text-[13.5px] leading-relaxed text-foreground">
-                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{queuedPrompt}</p>
-                </div>
+                <ChatUserMessage messageKey="queued" text={queuedPrompt} onOpenRoute={onOpenRoute} />
                 <p className="text-xs text-ink-faint">
                   {`Queued — starts once runtime is ready (${runtimeStatusLabel})`}
                 </p>
@@ -1173,6 +1140,8 @@ export function PrototypePromptThread({
                 effort={effort}
                 onModelChange={onModelChange}
                 onEffortChange={onEffortChange}
+                autoModel={autoModel}
+                onAutoModelChange={onAutoModelChange}
                 side="top"
                 disabled={isRunning}
               />

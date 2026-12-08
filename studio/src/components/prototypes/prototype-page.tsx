@@ -49,6 +49,7 @@ import {
 import { useOptionalChat } from '@/components/chat/chat-provider';
 import { extractLeadingPrototypeSlashCommand } from '@/lib/chat/slash-commands';
 import {
+  normalizeEffortForModel,
   parseSseChunkBuffer,
   type ActiveViewContext,
   type CardActionDescriptor,
@@ -110,6 +111,7 @@ import {
 import { primeStudioResource, useStudioResource } from '@/lib/use-studio-resource';
 import { CrossOriginIsolationGate } from './cross-origin-isolation-gate';
 import { PrototypeCodeDrawer } from './prototype-code-drawer';
+import { resolvePrototypeTurnModel } from '@/lib/prototypes/auto-model';
 import { usePrototypeModelPrefs } from './prototype-model-picker';
 import {
   PrototypePromptThread,
@@ -396,8 +398,16 @@ function PrototypeEditor({
 
   const id = resource.id;
   const view = prototypeView(search.get('view'));
-  const { model, effort, explicitModel, explicitEffort, setModel, setEffort } =
-    usePrototypeModelPrefs();
+  const {
+    model,
+    effort,
+    explicitModel,
+    explicitEffort,
+    autoModel,
+    setModel,
+    setEffort,
+    setAutoModel,
+  } = usePrototypeModelPrefs();
 
   const [title, setTitle] = useState(resource.title);
   const [titleInput, setTitleInput] = useState(resource.title);
@@ -489,6 +499,7 @@ function PrototypeEditor({
   const effortRef = useRef(effort);
   const explicitModelRef = useRef(explicitModel);
   const explicitEffortRef = useRef(explicitEffort);
+  const autoModelRef = useRef(autoModel);
   const userEditedTitleRef = useRef(false);
   const hasCompletedTurnsRef = useRef(false);
   const turnsRef = useRef<PrototypeTurnRecord[]>([]);
@@ -541,11 +552,12 @@ function PrototypeEditor({
     effortRef.current = effort;
     explicitModelRef.current = explicitModel;
     explicitEffortRef.current = explicitEffort;
+    autoModelRef.current = autoModel;
     modelClientRef.current?.setModelConfig({
       model: explicitModel ?? model,
       effort: explicitEffort ?? effort,
     });
-  }, [model, effort, explicitModel, explicitEffort]);
+  }, [model, effort, explicitModel, explicitEffort, autoModel]);
 
   const publishedViewContext = useMemo<ActiveViewContext>(
     () => ({
@@ -795,8 +807,26 @@ function PrototypeEditor({
       previewErrorsRef.current = [];
       setLatestPreviewError(null);
 
-      const chosenModel = explicitModelRef.current ?? modelRef.current;
-      const chosenEffort = explicitEffortRef.current ?? effortRef.current;
+      // With Auto model, pick once here and keep that model for every step of
+      // the turn. A turn that is being resumed keeps the model it started with.
+      const { model: chosenModel, routing: turnRouting } = await resolvePrototypeTurnModel({
+        autoModel: autoModelRef.current && !existingPendingTurnId,
+        fallbackModel: explicitModelRef.current ?? modelRef.current,
+        fetchApi: studioFetch,
+        text: promptText,
+        referenceKinds: turnReferences?.map((reference) => reference.kind),
+      });
+      const chosenEffort = normalizeEffortForModel(
+        chosenModel,
+        explicitEffortRef.current ?? effortRef.current,
+      );
+      // A resumed turn was routed when it was created; keep showing that.
+      const autoRouted =
+        turnRouting !== null ||
+        Boolean(
+          existingPendingTurnId &&
+            turnsRef.current.find((item) => item.id === existingPendingTurnId)?.autoModel,
+        );
       modelClient.setModelConfig({
         model: chosenModel,
         effort: chosenEffort,
@@ -836,6 +866,7 @@ function PrototypeEditor({
         existingTurnId: existingPendingTurnId ?? null,
         startedAt: runStartedAt,
         executionMode: resolvedMode,
+        autoRoutedModel: autoRouted ? chosenModel : null,
         userPrompt: promptText,
         ...(turnReferences && turnReferences.length > 0
           ? { references: turnReferences }
@@ -973,6 +1004,7 @@ function PrototypeEditor({
             status,
             executionMode: resolvedMode,
             model: stepMeta?.resolvedModel ?? chosenModel,
+            ...(autoRouted ? { autoModel: true } : {}),
             effort: stepMeta?.resolvedEffort ?? chosenEffort,
             interactionId: modelClient.getLastInteractionId(),
             thoughtSummary: outcome.thoughtSummary,
@@ -1053,14 +1085,25 @@ function PrototypeEditor({
       if (runningTurnLockRef.current) return;
       runningTurnLockRef.current = true;
 
-      const chosenModel = explicitModelRef.current ?? modelRef.current;
-      const chosenEffort = explicitEffortRef.current ?? effortRef.current;
+      const { model: chosenModel, routing: turnRouting } = await resolvePrototypeTurnModel({
+        autoModel: autoModelRef.current,
+        fallbackModel: explicitModelRef.current ?? modelRef.current,
+        fetchApi: studioFetch,
+        text: promptText,
+        referenceKinds: turnReferences?.map((reference) => reference.kind),
+        slashCommand,
+      });
+      const chosenEffort = normalizeEffortForModel(
+        chosenModel,
+        explicitEffortRef.current ?? effortRef.current,
+      );
       const controller = new AbortController();
       studioTurnAbortRef.current = controller;
 
       setActiveRun({
         existingTurnId: null,
         startedAt: Date.now(),
+        autoRoutedModel: turnRouting ? chosenModel : null,
         userPrompt: promptText,
         slashCommand,
         ...(turnReferences && turnReferences.length > 0
@@ -1088,6 +1131,7 @@ function PrototypeEditor({
               ? { references: turnReferences }
               : {}),
             model: chosenModel,
+            ...(turnRouting ? { autoModel: true } : {}),
             effort: chosenEffort,
           }),
           signal: controller.signal,
@@ -2318,8 +2362,10 @@ function PrototypeEditor({
       model={model}
       effort={effort}
       defaultDriveMode={defaultDriveMode}
+      autoModel={autoModel}
       onModelChange={setModel}
       onEffortChange={setEffort}
+      onAutoModelChange={setAutoModel}
       onSendPrompt={handleSendPrompt}
       onStopRun={handleStopRun}
       onRestoreTurn={(turn) => void handleRestoreTurn(turn)}

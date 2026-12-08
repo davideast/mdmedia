@@ -9,13 +9,14 @@ import { ChatReferencePopover } from '@/components/chat/chat-reference-popover';
 import { useStudioReferencePicker } from '@/components/chat/use-studio-reference-picker';
 import { WorkbenchPanel } from '@/components/shell/workbench-panel';
 import { Button } from '@/components/ui/button';
-import { studioJson } from '@/lib/media-client';
+import { studioFetch, studioJson } from '@/lib/media-client';
 import {
   prototypeHref,
   type PrototypeResource,
   type PrototypeSummary,
 } from '@/lib/prototype';
 import { primeStudioResource, useStudioResource } from '@/lib/use-studio-resource';
+import { resolvePrototypeTurnModel } from '@/lib/prototypes/auto-model';
 import { PrototypeModelPicker, usePrototypeModelPrefs } from './prototype-model-picker';
 
 const STARTER_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
@@ -72,8 +73,16 @@ export function PrototypeListPage() {
     '/api/v1/prototypes',
   );
   const router = useRouter();
-  const { model, effort, explicitModel, explicitEffort, setModel, setEffort } =
-    usePrototypeModelPrefs();
+  const {
+    model,
+    effort,
+    explicitModel,
+    explicitEffort,
+    autoModel,
+    setModel,
+    setEffort,
+    setAutoModel,
+  } = usePrototypeModelPrefs();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [prompt, setPrompt] = useState('');
@@ -139,12 +148,21 @@ export function PrototypeListPage() {
     setCreating(true);
     setFailure('');
     try {
+      // With Auto model, pick the model for this first turn before creating.
+      const turnModel = await resolvePrototypeTurnModel({
+        autoModel,
+        fallbackModel: explicitModel ?? model,
+        fetchApi: studioFetch,
+        text: effectivePrompt,
+        referenceKinds: refsToSend?.map((ref) => ref.kind),
+      });
       const created = await studioJson<PrototypeResource>('/api/v1/prototypes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: effectivePrompt,
-          model: explicitModel ?? model,
+          model: turnModel.model,
+          ...(turnModel.routing ? { autoModel: true } : {}),
           effort: explicitEffort ?? effort,
           ...(refsToSend ? { references: refsToSend } : {}),
         }),
@@ -289,6 +307,8 @@ export function PrototypeListPage() {
                   effort={effort}
                   onModelChange={setModel}
                   onEffortChange={setEffort}
+                  autoModel={autoModel}
+                  onAutoModelChange={setAutoModel}
                   side="bottom"
                   disabled={creating}
                 />

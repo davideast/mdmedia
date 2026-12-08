@@ -10,12 +10,12 @@ import { validateChatEntityReferences } from '../../../../../../../lib/chat/refe
 import { getSlashCommand } from '../../../../../../../lib/chat/slash-commands';
 import {
   CHAT_EFFORT_LEVELS,
-  CHAT_MODELS,
+  CHAT_MODEL_SELECTIONS,
   isChatEffortLevel,
-  isChatModelName,
+  isChatModelSelection,
   type ActiveViewContext,
   type ChatEffortLevel,
-  type ChatModelName,
+  type ChatModelSelection,
   type SlashCommandId,
 } from '../../../../../../../lib/chat/types';
 import { validMediaId } from '../../../../../../../lib/image-request';
@@ -154,13 +154,13 @@ export async function POST(request: Request, context: Context): Promise<Response
     return apiError(400, 'invalid_message_id', 'Invalid `assistantMessageId`.');
   }
 
-  let requestedModel: ChatModelName | undefined;
+  let requestedModel: ChatModelSelection | undefined;
   if (body.model !== undefined && body.model !== null) {
-    if (!isChatModelName(body.model)) {
+    if (!isChatModelSelection(body.model)) {
       return apiError(
         400,
         'invalid_chat_model',
-        `Chat model must be one of ${CHAT_MODELS.join(', ')}.`,
+        `Chat model must be one of ${CHAT_MODEL_SELECTIONS.join(', ')}.`,
       );
     }
     requestedModel = body.model;
@@ -181,7 +181,7 @@ export async function POST(request: Request, context: Context): Promise<Response
   if (requestedModel === undefined || requestedEffort === undefined) {
     try {
       const saved = await loadUserSettings(caller.uid);
-      if (requestedModel === undefined) requestedModel = saved.chatModel;
+      if (requestedModel === undefined) requestedModel = saved.chatModelSelection;
       if (requestedEffort === undefined) requestedEffort = saved.chatEffort;
     } catch {
       // Fall back to server defaults if user profile is unavailable

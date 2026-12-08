@@ -9,6 +9,7 @@
  * - Automatic Step-0 fallback to compact transcript replay when `previous_interaction_id` expires (400/404)
  * - Staged action persistence (`chatStagedActions/{callId}`) and `StoredChatMessage` persistence
  * - Clean `AbortSignal` cancellation
+ * - Auto model routing: when the requested model is `auto`, one routing call per user turn picks the model
  */
 
 import { randomUUID } from 'node:crypto';
@@ -19,6 +20,7 @@ import {
   getServerChatStore,
   type ChatStorePort,
 } from './chat-store-server';
+import { defaultDecisionsClient } from './decisions-client-server';
 import {
   configuredChatModel,
   defaultInteractionsClient,
@@ -30,6 +32,7 @@ import {
   type InteractionInput,
   type InteractionToolChoice,
 } from './interactions-stream';
+import { routeChatModel, routingFallbackModel, type ChatDecisionsClient } from './model-router';
 import { recommendedToolForReferenceKind } from './references';
 import { extractLeadingSlashCommand, getSlashCommand } from './slash-commands';
 import {
@@ -40,6 +43,7 @@ import {
   type ChatToolDefinition,
 } from './tools';
 import {
+  AUTO_CHAT_MODEL,
   DEFAULT_CHAT_EFFORT,
   DEFAULT_CHAT_MODEL,
   formatActiveViewPillLabel,
@@ -52,6 +56,7 @@ import {
   type ChatEntityReference,
   type ChatModelName,
   type ChatResultPart,
+  type ChatRoutingRecord,
   type ChatSseEvent,
   type ChatThreadSummary,
   type SlashCommandId,
@@ -63,9 +68,30 @@ export {
   DEFAULT_CHAT_MODEL,
   configuredChatModel,
   extractThoughtHeadline,
+  type ChatDecisionsClient,
   type ChatInteractionsClient,
 };
 export const MAX_TOOL_STEPS = 5;
+
+interface ChatTurnClients {
+  interactionsClient?: ChatInteractionsClient;
+  decisionsClient?: ChatDecisionsClient;
+}
+
+let chatTurnClientsForTests: ChatTurnClients | null = null;
+
+/**
+ * Replaces the network clients for turns that do not pass their own, so API
+ * route tests can run a whole turn without the network. Pass `null` to restore.
+ */
+export function setChatTurnClientsForTests(clients: ChatTurnClients | null): void {
+  chatTurnClientsForTests = clients;
+}
+
+/** The Decisions client to route with: the test override if set, else the environment's. */
+export function resolveChatDecisionsClient(): ChatDecisionsClient {
+  return chatTurnClientsForTests?.decisionsClient ?? defaultDecisionsClient();
+}
 
 export function computeSlashStepToolChoice(
   stepIndex: number,
@@ -383,6 +409,9 @@ export interface RunChatTurnParams {
   signal: AbortSignal;
   store?: ChatStorePort;
   interactionsClient?: ChatInteractionsClient;
+  /** Used only when `model` is `auto`. */
+  decisionsClient?: ChatDecisionsClient;
+  /** A model name, or `auto` to let routing pick one for this user message. */
   model?: string;
   effort?: ChatEffortLevel | null;
   onEvent?: (event: ChatSseEvent) => void | Promise<void>;
@@ -405,11 +434,19 @@ export async function runChatTurn(params: RunChatTurnParams): Promise<RunChatTur
     onEvent,
   } = params;
   const chatStore = params.store ?? getServerChatStore();
-  const interactionsClient = params.interactionsClient ?? defaultInteractionsClient();
-  const model = params.model?.trim() || configuredChatModel();
+  const interactionsClient =
+    params.interactionsClient ??
+    chatTurnClientsForTests?.interactionsClient ??
+    defaultInteractionsClient();
+  const requestedModel = params.model?.trim();
+  const autoRoute = requestedModel === AUTO_CHAT_MODEL;
+  // With Auto this is only the starting value; routing replaces it once, below,
+  // before the first model step, and it then stays fixed for every tool step.
+  let model = autoRoute ? configuredChatModel() : requestedModel || configuredChatModel();
+  let routing: ChatRoutingRecord | null = null;
   const effort: ChatEffortLevel =
     params.effort && isChatEffortLevel(params.effort) ? params.effort : DEFAULT_CHAT_EFFORT;
-  const normalizedModel: ChatModelName | null = isChatModelName(model) ? model : null;
+  let normalizedModel: ChatModelName | null = isChatModelName(model) ? model : null;
 
   const events: ChatSseEvent[] = [];
   const emit = async (event: ChatSseEvent) => {
@@ -507,6 +544,25 @@ export async function runChatTurn(params: RunChatTurnParams): Promise<RunChatTur
     assistantMessageId,
   });
 
+  if (autoRoute) {
+    // One routing call per user message. It sees only this message, never the
+    // thread, and cannot fail the turn: any problem resolves to the default model.
+    const outcome = await routeChatModel({
+      client:
+        params.decisionsClient ?? resolveChatDecisionsClient(),
+      input: {
+        text: effectiveUserText || params.text,
+        referenceKinds: (params.references ?? []).map((reference) => reference.kind),
+        slashCommand: effectiveSlashCommand,
+      },
+      defaultModel: routingFallbackModel(process.env.STUDIO_CHAT_MODEL),
+      signal,
+    });
+    model = outcome.model;
+    routing = outcome.routing;
+    normalizedModel = isChatModelName(model) ? model : null;
+  }
+
   const allowedTools = getAllowedToolsForCaller(caller);
   const allowedToolNames = new Set(allowedTools.map((t) => t.name));
   const geminiTools = toGeminiFunctionDeclarations(allowedTools);
@@ -577,6 +633,7 @@ export async function runChatTurn(params: RunChatTurnParams): Promise<RunChatTur
       interactionId: finalInteractionId,
       model: normalizedModel,
       effort,
+      ...(routing ? { routing } : {}),
       createdAt: assistantCreatedAt,
     };
     const persisted = await chatStore.appendMessage(caller.uid, currentThread.id, snapshot, {

@@ -219,6 +219,7 @@ function toTurnRecord(stored: StoredPrototypeTurnDoc): PrototypeTurnRecord {
     status: stored.status,
     ...(stored.executionMode !== undefined ? { executionMode: stored.executionMode } : {}),
     model: stored.model,
+    ...(stored.autoModel ? { autoModel: true } : {}),
     effort: stored.effort,
     interactionId: stored.interactionId,
     ...(stored.references && stored.references.length > 0
@@ -751,6 +752,15 @@ export function mergePreservedPrototypeResultParts(
   });
 }
 
+/** Whether Auto model chose the turn's model. Absent means "leave as stored". */
+function parseOptionalAutoModel(value: unknown, code: string): boolean | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'boolean') {
+    throw new PrototypeError(400, code, 'autoModel must be true or false.');
+  }
+  return value;
+}
+
 export async function createPrototype(
   uid: string,
   body: Record<string, unknown>,
@@ -762,12 +772,13 @@ export async function createPrototype(
     'references',
     'model',
     'effort',
+    'autoModel',
   ]);
   if (Object.keys(body).some((key) => !allowedKeys.has(key))) {
     throw new PrototypeError(
       400,
       'invalid_prototype',
-      'Only title, template, prompt, references, model, and effort are supported.',
+      'Only title, template, prompt, references, model, effort, and autoModel are supported.',
     );
   }
   if (
@@ -792,6 +803,7 @@ export async function createPrototype(
         : inferPrototypeTemplateFromPrompt(effectiveSeedPrompt);
   const model = parseOptionalModel(body.model);
   const effort = parseOptionalEffort(body.effort);
+  const autoModel = parseOptionalAutoModel(body.autoModel, 'invalid_prototype');
   const nextTitle =
     body.title !== undefined
       ? parseTitle(body.title)
@@ -841,6 +853,7 @@ export async function createPrototype(
       assistantText: '',
       status: 'pending',
       model,
+      ...(autoModel ? { autoModel: true } : {}),
       effort,
       interactionId: null,
       ...(references ? { references } : {}),
@@ -920,6 +933,7 @@ export async function savePrototypeTurn(
 
   const model = parseOptionalModel(body.model);
   const effort = parseOptionalEffort(body.effort);
+  const autoModel = parseOptionalAutoModel(body.autoModel, 'invalid_turn');
   const executionMode = parseOptionalExecutionMode(body.executionMode);
   const references = parseOptionalReferences(body.references, 'invalid_turn');
   const slashCommand = parseOptionalSlashCommand(body.slashCommand);
@@ -996,6 +1010,7 @@ export async function savePrototypeTurn(
     status,
     ...(mergedExecutionMode !== undefined ? { executionMode: mergedExecutionMode } : {}),
     model: model ?? existingTurn?.model ?? null,
+    ...((autoModel ?? existingTurn?.autoModel) ? { autoModel: true } : {}),
     effort: effort ?? existingTurn?.effort ?? null,
     interactionId: interactionId ?? existingTurn?.interactionId ?? null,
     ...(mergedRefs && mergedRefs.length > 0 ? { references: mergedRefs } : {}),

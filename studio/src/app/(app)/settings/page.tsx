@@ -23,7 +23,10 @@ import { VoicePicker } from "@/components/studio/voice-picker";
 import { useAuth } from "@/lib/auth-context";
 import {
   CHAT_EFFORT_OPTIONS,
-  CHAT_MODELS,
+  AUTO_CHAT_MODEL,
+  AUTO_CHAT_MODEL_OPTION,
+  CHAT_MODEL_SELECTIONS,
+  chatModelSelectionSettings,
   DEFAULT_SETTINGS,
   DELIVERY_PRESETS,
   INSTRUCTION_PRESETS,
@@ -31,7 +34,7 @@ import {
   settingsDefaultVoice,
   TTS_MODELS,
   type ChatEffortLevel,
-  type ChatModelName,
+  type ChatModelSelection,
   type HighlightColorId,
   type TTSModelName,
   type UserSettings,
@@ -344,20 +347,22 @@ export default function SettingsPage() {
 
           <Row
             label="Chat model"
-            hint="Model used across chat turns and tool calls."
+            hint="Model used across chat turns and tool calls. Auto model picks one for each message."
             htmlFor="chat-model"
           >
             <Select
-              value={settings.chatModel}
-              onValueChange={(value) => save({ chatModel: value as ChatModelName })}
+              value={settings.chatModelSelection}
+              onValueChange={(value) =>
+                save(chatModelSelectionSettings(value as ChatModelSelection))
+              }
             >
               <SelectTrigger id="chat-model" className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {CHAT_MODELS.map((model) => (
+                {CHAT_MODEL_SELECTIONS.map((model) => (
                   <SelectItem key={model} value={model}>
-                    {model}
+                    {model === AUTO_CHAT_MODEL ? AUTO_CHAT_MODEL_OPTION.label : model}
                   </SelectItem>
                 ))}
               </SelectContent>

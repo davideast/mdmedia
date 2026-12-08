@@ -3,6 +3,7 @@
 import { useState, type JSX } from "react";
 import { ChevronRight } from "lucide-react";
 import { cn } from "cn";
+import { ChatMarkdown } from "./chat-markdown";
 
 export interface ChatThoughtDisclosureProps {
   streaming: boolean;
@@ -12,6 +13,20 @@ export interface ChatThoughtDisclosureProps {
   fullText?: string | null;
   expandableWhileStreaming?: boolean;
   elapsedSeconds?: number | null;
+}
+
+/**
+ * Thought text as the model wrote it. Thought summaries are markdown (a bold
+ * headline, paragraphs, sometimes lists or code), so they render as markdown in
+ * the same quiet type as the rest of the disclosure.
+ */
+export function ChatThoughtText({ text }: { text: string }): JSX.Element {
+  return (
+    <ChatMarkdown
+      markdown={text}
+      className="gap-2 text-xs leading-relaxed text-ink-muted"
+    />
+  );
 }
 
 export function ChatThoughtDisclosure({
@@ -85,16 +100,12 @@ export function ChatThoughtDisclosure({
             data-testid="prototype-thought-content"
             className="max-h-60 overflow-y-auto border-l border-border px-3 py-1.5"
           >
-            <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-ink-muted">
-              {normalizedFullText}
-            </p>
+            <ChatThoughtText text={normalizedFullText} />
           </div>
         ) : (
           <div className="flex flex-col gap-1.5 border-l border-border px-3 py-1.5">
             {steps.map((step, index) => (
-              <p key={index} className="t-meta min-w-0 break-words text-ink-muted">
-                {step}
-              </p>
+              <ChatThoughtText key={index} text={step} />
             ))}
           </div>
         )

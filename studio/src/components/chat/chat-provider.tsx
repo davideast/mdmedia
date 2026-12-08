@@ -25,7 +25,8 @@ import {
   DEFAULT_CHAT_MODEL,
   formatActiveViewPillLabel,
   isChatEffortLevel,
-  isChatModelName,
+  chatModelSelectionSettings,
+  isChatModelSelection,
   parseSseChunkBuffer,
   type ActiveViewContext,
   type ActionCardState,
@@ -33,7 +34,7 @@ import {
   type ChatEffortLevel,
   type ChatEntityReference,
   type ChatMediaType,
-  type ChatModelName,
+  type ChatModelSelection,
   type ChatResultPart,
   type ChatShellController,
   type ChatSseEvent,
@@ -80,9 +81,9 @@ export interface ChatContextValue extends ChatShellController {
   errorMessage: string | null;
   ambientMuted: boolean;
   setAmbientMuted: (muted: boolean) => void;
-  chatModel: ChatModelName;
+  chatModelSelection: ChatModelSelection;
   chatEffort: ChatEffortLevel;
-  setChatModel: (model: ChatModelName) => void;
+  setChatModelSelection: (selection: ChatModelSelection) => void;
   setChatEffort: (effort: ChatEffortLevel) => void;
   pendingSlashCommand: SlashCommandId | null;
   setPendingSlashCommand: (cmd: SlashCommandId | null) => void;
@@ -198,7 +199,7 @@ export function ChatProvider({
   const [streamingParts, setStreamingParts] = useState<ChatResultPart[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [ambientMuted, setAmbientMuted] = useState(false);
-  const [chatModel, setChatModelState] = useState<ChatModelName>(DEFAULT_CHAT_MODEL);
+  const [chatModelSelection, setChatModelState] = useState<ChatModelSelection>(DEFAULT_CHAT_MODEL);
   const [chatEffort, setChatEffortState] = useState<ChatEffortLevel>(DEFAULT_CHAT_EFFORT);
   const [pendingSlashCommand, setPendingSlashCommand] = useState<SlashCommandId | null>(
     null,
@@ -224,7 +225,7 @@ export function ChatProvider({
         setActiveThreadId(savedThreadId.trim());
       }
       const savedChatModel = window.localStorage.getItem(CHAT_MODEL_STORAGE_KEY);
-      if (isChatModelName(savedChatModel)) {
+      if (isChatModelSelection(savedChatModel)) {
         setChatModelState(savedChatModel);
       }
       const savedChatEffort = window.localStorage.getItem(CHAT_EFFORT_STORAGE_KEY);
@@ -236,11 +237,12 @@ export function ChatProvider({
     }
   }, []);
 
-  const profileChatModel = authState?.profile?.settings.chatModel;
+  const profileSettings = authState?.profile?.settings;
+  const profileChatModel = profileSettings?.chatModelSelection ?? profileSettings?.chatModel;
   const profileChatEffort = authState?.profile?.settings.chatEffort;
 
   useEffect(() => {
-    if (profileChatModel && isChatModelName(profileChatModel)) {
+    if (isChatModelSelection(profileChatModel)) {
       setChatModelState(profileChatModel);
     }
   }, [profileChatModel]);
@@ -251,9 +253,9 @@ export function ChatProvider({
     }
   }, [profileChatEffort]);
 
-  const setChatModel = useCallback(
-    (nextModel: ChatModelName) => {
-      if (!isChatModelName(nextModel)) return;
+  const setChatModelSelection = useCallback(
+    (nextModel: ChatModelSelection) => {
+      if (!isChatModelSelection(nextModel)) return;
       setChatModelState(nextModel);
       try {
         window.localStorage.setItem(CHAT_MODEL_STORAGE_KEY, nextModel);
@@ -261,7 +263,7 @@ export function ChatProvider({
         /* Ignore storage errors. */
       }
       if (authState?.user) {
-        void authState.updateSettings({ chatModel: nextModel });
+        void authState.updateSettings(chatModelSelectionSettings(nextModel));
       }
     },
     [authState],
@@ -883,7 +885,7 @@ export function ChatProvider({
               text: trimmedText,
               slashCommand: slashCommand ?? null,
               ...(hasRefs ? { references } : {}),
-              model: chatModel,
+              model: chatModelSelection,
               effort: chatEffort,
               viewContext: viewSnapshot,
               contextBadge,
@@ -978,7 +980,7 @@ export function ChatProvider({
       activeThreadTitle,
       ambientMuted,
       chatEffort,
-      chatModel,
+      chatModelSelection,
       clearStreamingBuffers,
       executeClientAction,
       persistActiveThreadId,
@@ -1203,9 +1205,9 @@ export function ChatProvider({
       errorMessage,
       ambientMuted,
       setAmbientMuted,
-      chatModel,
+      chatModelSelection,
       chatEffort,
-      setChatModel,
+      setChatModelSelection,
       setChatEffort,
       pendingSlashCommand,
       setPendingSlashCommand,
@@ -1245,9 +1247,9 @@ export function ChatProvider({
       streamingParts,
       errorMessage,
       ambientMuted,
-      chatModel,
+      chatModelSelection,
       chatEffort,
-      setChatModel,
+      setChatModelSelection,
       setChatEffort,
       pendingSlashCommand,
       startNewThread,

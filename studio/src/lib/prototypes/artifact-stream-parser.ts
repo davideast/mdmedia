@@ -104,6 +104,25 @@ export function countSourceLines(text: string): number {
   return count;
 }
 
+const EMPTY_FENCE = /(^|\n)[ \t]*(```|~~~)[A-Za-z0-9_+-]*[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*\2[ \t]*(?=\r?\n|$)/g;
+const TRAILING_OPEN_FENCE = /(^|\n)[ \t]*(```|~~~)[A-Za-z0-9_+-]*[ \t]*(?:\r?\n[ \t]*)*$/;
+
+/**
+ * Removes code fences left empty in builder prose. Models sometimes wrap their
+ * artifact tags in a fence such as ```xml; once the tags are taken out, only
+ * the empty fence remains and would show as a blank code block. A fence that
+ * has opened but has no content yet is hidden too, so it does not flash while
+ * the reply streams.
+ */
+export function stripEmptyCodeFences(text: string): string {
+  if (!text.includes('```') && !text.includes('~~~')) return text;
+  return text
+    .replace(EMPTY_FENCE, '$1')
+    .replace(TRAILING_OPEN_FENCE, '$1')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function stripWrappingCodeFence(rawContent: string): string {
   let content = rawContent;
   if (content.startsWith('\r\n')) {

@@ -162,6 +162,8 @@ export interface PrototypeTurnRecord {
   status: PrototypeTurnStatus;
   executionMode?: PrototypeResolvedExecutionMode | null;
   model: ChatModelName | null;
+  /** True when Auto model chose `model` for this turn. */
+  autoModel?: boolean;
   effort: ChatEffortLevel | null;
   interactionId: string | null;
   references?: ChatEntityReference[];

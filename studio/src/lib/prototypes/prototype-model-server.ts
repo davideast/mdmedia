@@ -327,8 +327,15 @@ export function resolvePrototypeFirstTokenTimeoutMs(params: {
   return DEEP_BUILD_FIRST_TOKEN_TIMEOUT_MS;
 }
 
+const GEMINI_4_MODELS: ReadonlySet<string> = new Set([
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-hydrogen',
+]);
+
 function nextFallbackModel(currentModel: string): ChatModelName | null {
-  if (currentModel === 'gemini-4-argon') return 'gemini-3.8-flash';
+  if (GEMINI_4_MODELS.has(currentModel)) return 'gemini-3.8-flash';
   if (currentModel === 'gemini-3.8-flash') return 'gemini-3.5-flash-lite';
   return null;
 }
