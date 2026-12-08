@@ -4,7 +4,13 @@
  * Interactions stream engine (`interactions-stream.ts`).
  */
 
-import type { Content, FunctionDeclaration, Interactions, Part } from '@google/genai';
+import {
+  ThinkingLevel,
+  type Content,
+  type FunctionDeclaration,
+  type Interactions,
+  type Part,
+} from '@google/genai';
 import type {
   ModelEvent,
   ModelMessage,
@@ -36,6 +42,17 @@ import {
   type PrototypeModelSseEnvelope,
   type PrototypeModelStepMeta,
 } from './protocol';
+import {
+  MAX_PROTOTYPE_INFERENCE_OUTPUT_CHARS,
+  MAX_PROTOTYPE_INFERENCE_OUTPUT_TOKENS,
+  PROTOTYPE_INFERENCE_RATE_LIMIT_PER_MINUTE,
+  PROTOTYPE_INFERENCE_RATE_WINDOW_MS,
+  PROTOTYPE_INFERENCE_TIMEOUT_MS,
+  type PrototypeInferenceRateLimiter,
+  type PrototypeInferenceRequest,
+  type PrototypeInferenceResponse,
+} from './inference';
+import { createRateLimiter } from '../rate-limit';
 import { resolvePrototypeStudioReferencesBlock } from './prototype-studio-context-server';
 
 export type { PrototypeModelSseEnvelope, PrototypeModelStepMeta };
@@ -731,4 +748,274 @@ export function createPrototypeModelSseStream(
       }
     },
   });
+}
+
+export class PrototypeInferenceError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly retryAfterSeconds?: number,
+  ) {
+    super(message);
+    this.name = 'PrototypeInferenceError';
+  }
+}
+
+/**
+ * In-memory sliding-window rate limiter for prototype inference.
+ *
+ * NOTE: Limits are enforced **per server process** (held in memory in this
+ * Node process and reset on server restart). Kept behind the
+ * `PrototypeInferenceRateLimiter` interface so a distributed store can be
+ * substituted without altering callers.
+ */
+export function createInMemoryPrototypeInferenceRateLimiter(options?: {
+  limit?: number;
+  windowMs?: number;
+  now?: () => number;
+}): PrototypeInferenceRateLimiter {
+  const limiter = createRateLimiter({
+    limit: options?.limit ?? PROTOTYPE_INFERENCE_RATE_LIMIT_PER_MINUTE,
+    windowMs: options?.windowMs ?? PROTOTYPE_INFERENCE_RATE_WINDOW_MS,
+    now: options?.now,
+  });
+  return {
+    take(prototypeId: string): number {
+      return limiter.take(prototypeId);
+    },
+  };
+}
+
+let defaultInferenceRateLimiter: PrototypeInferenceRateLimiter =
+  createInMemoryPrototypeInferenceRateLimiter();
+let testInferenceRateLimiterOverride: PrototypeInferenceRateLimiter | null = null;
+let testInferenceTimeoutMsOverride: number | null = null;
+
+export function setPrototypeInferenceRateLimiterForTests(
+  limiter: PrototypeInferenceRateLimiter | null,
+): void {
+  testInferenceRateLimiterOverride = limiter;
+}
+
+export function resetPrototypeInferenceRateLimiterForTests(): void {
+  testInferenceRateLimiterOverride = null;
+  defaultInferenceRateLimiter = createInMemoryPrototypeInferenceRateLimiter();
+}
+
+export function setPrototypeInferenceTimeoutMsForTests(timeoutMs: number | null): void {
+  testInferenceTimeoutMsOverride = timeoutMs;
+}
+
+export function consumePrototypeInferenceRateLimit(prototypeId: string): number {
+  const limiter = testInferenceRateLimiterOverride ?? defaultInferenceRateLimiter;
+  return limiter.take(prototypeId);
+}
+
+const JSON_OBJECT_SYSTEM_INSTRUCTION =
+  'Respond with a single valid JSON object only. Do not wrap the output in markdown code fences or commentary.';
+
+function sanitizeInferenceErrorMessage(raw: string): string {
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[redacted]')
+    .replace(/([?&]key=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+    .trim()
+    .slice(0, 300);
+}
+
+function toInferenceError(error: unknown): PrototypeInferenceError {
+  if (error instanceof PrototypeInferenceError) {
+    return error;
+  }
+  const status =
+    error && typeof error === 'object' && 'status' in error && typeof (error as { status?: unknown }).status === 'number'
+      ? (error as { status: number }).status
+      : undefined;
+  const rawMessage = error instanceof Error && error.message ? error.message : String(error || 'Model call failed.');
+  const safeMessage = sanitizeInferenceErrorMessage(rawMessage) || 'Model call failed.';
+
+  if (status === 429 || /\b(429|RESOURCE_EXHAUSTED)\b/i.test(rawMessage)) {
+    return new PrototypeInferenceError(
+      429,
+      'upstream_rate_limited',
+      'Model capacity is temporarily limited. Try again shortly.',
+    );
+  }
+  if (status === 504 || /\b(504|DEADLINE_EXCEEDED)\b/i.test(rawMessage)) {
+    return new PrototypeInferenceError(
+      504,
+      'inference_timeout',
+      'The model timed out before completing a response.',
+    );
+  }
+  if (
+    status === 400 ||
+    status === 422 ||
+    /\b(prohibited_content|safety|blocked)\b/i.test(rawMessage)
+  ) {
+    return new PrototypeInferenceError(
+      422,
+      'inference_blocked',
+      safeMessage,
+    );
+  }
+  return new PrototypeInferenceError(
+    502,
+    'inference_failed',
+    `Inference failed: ${safeMessage}`,
+  );
+}
+
+export interface RunPrototypeInferenceOptions {
+  request: PrototypeInferenceRequest;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  contentStreamClient?: ChatContentStreamClient;
+}
+
+/**
+ * Single-turn, stateless text inference for running Studio prototypes.
+ *
+ * Reuses the existing `ChatContentStreamClient` seam (`testContentStreamClientOverride`
+ * / `defaultContentStreamClient()`) with no tools, no thinking output, and no
+ * conversation state.
+ */
+export async function runPrototypeInference(
+  options: RunPrototypeInferenceOptions,
+): Promise<PrototypeInferenceResponse> {
+  const { request, signal } = options;
+  if (signal?.aborted) {
+    throw new PrototypeInferenceError(499, 'inference_aborted', 'Inference request was aborted.');
+  }
+
+  const effectiveTimeoutMs = Math.max(
+    1,
+    options.timeoutMs ?? testInferenceTimeoutMsOverride ?? PROTOTYPE_INFERENCE_TIMEOUT_MS,
+  );
+  const client =
+    options.contentStreamClient ??
+    testContentStreamClientOverride ??
+    defaultContentStreamClient();
+
+  const systemInstruction = request.json
+    ? request.system
+      ? `${request.system}\n\n${JSON_OBJECT_SYSTEM_INSTRUCTION}`
+      : JSON_OBJECT_SYSTEM_INSTRUCTION
+    : request.system;
+
+  const thinkingLevel =
+    request.model === 'gemini-3.5-flash-lite'
+      ? ThinkingLevel.MINIMAL
+      : ThinkingLevel.LOW;
+
+  const attemptController = new AbortController();
+  const onCallerAbort = () => attemptController.abort();
+  signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      attemptController.abort();
+      reject(
+        new PrototypeInferenceError(
+          504,
+          'inference_timeout',
+          `Inference timed out after ${Math.max(1, Math.round(effectiveTimeoutMs / 1000))} seconds.`,
+        ),
+      );
+    }, effectiveTimeoutMs);
+  });
+
+  const execute = async (): Promise<PrototypeInferenceResponse> => {
+    const stream = await client.generateContentStream({
+      model: request.model,
+      contents: [{ role: 'user', parts: [{ text: request.prompt }] }],
+      config: {
+        ...(systemInstruction ? { systemInstruction } : {}),
+        ...(request.json ? { responseMimeType: 'application/json' } : {}),
+        maxOutputTokens: MAX_PROTOTYPE_INFERENCE_OUTPUT_TOKENS,
+        abortSignal: attemptController.signal,
+        thinkingConfig: {
+          includeThoughts: false,
+          thinkingLevel,
+        },
+      },
+    });
+
+    const textChunks: string[] = [];
+    let collectedChars = 0;
+
+    for await (const chunk of stream) {
+      if (timedOut) {
+        throw new PrototypeInferenceError(
+          504,
+          'inference_timeout',
+          `Inference timed out after ${Math.max(1, Math.round(effectiveTimeoutMs / 1000))} seconds.`,
+        );
+      }
+      if (signal?.aborted) {
+        throw new PrototypeInferenceError(499, 'inference_aborted', 'Inference request was aborted.');
+      }
+
+      const parts = chunk?.candidates?.[0]?.content?.parts;
+      if (!Array.isArray(parts)) continue;
+      for (const part of parts) {
+        if (!part || typeof part !== 'object') continue;
+        // Never emit thinking output or tool calls to prototype callers.
+        if (part.thought === true) continue;
+        if (typeof part.text !== 'string' || !part.text) continue;
+        const remaining = MAX_PROTOTYPE_INFERENCE_OUTPUT_CHARS - collectedChars;
+        if (remaining <= 0) break;
+        const slice = part.text.length > remaining ? part.text.slice(0, remaining) : part.text;
+        textChunks.push(slice);
+        collectedChars += slice.length;
+      }
+      if (collectedChars >= MAX_PROTOTYPE_INFERENCE_OUTPUT_CHARS) {
+        break;
+      }
+    }
+
+    const text = textChunks.join('');
+    if (!text.trim()) {
+      throw new PrototypeInferenceError(
+        502,
+        'empty_model_response',
+        'The model returned an empty response.',
+      );
+    }
+
+    return {
+      text,
+      model: request.model,
+    };
+  };
+
+  const executionPromise = execute();
+  // Prevent unhandled rejection if timeout settles the race first.
+  executionPromise.catch(() => {});
+
+  try {
+    return await Promise.race([executionPromise, timeoutPromise]);
+  } catch (error) {
+    if (timedOut) {
+      throw new PrototypeInferenceError(
+        504,
+        'inference_timeout',
+        `Inference timed out after ${Math.max(1, Math.round(effectiveTimeoutMs / 1000))} seconds.`,
+      );
+    }
+    if (signal?.aborted || isAbortError(error, attemptController.signal)) {
+      throw new PrototypeInferenceError(499, 'inference_aborted', 'Inference request was aborted.');
+    }
+    throw toInferenceError(error);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    signal?.removeEventListener('abort', onCallerAbort);
+  }
 }

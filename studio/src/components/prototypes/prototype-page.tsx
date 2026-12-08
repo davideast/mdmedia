@@ -40,6 +40,10 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { usePublishChatViewContext } from '@/lib/chat-context-bridge';
+import { onAuthStateChanged } from 'firebase/auth';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { auth, db } from '@/lib/firebase';
+import { retryDeniedListener } from '@/lib/retry-denied-listener';
 import {
   MediaClientError,
   STUDIO_MUTATION_EVENT,
@@ -79,12 +83,15 @@ import {
   buildNodeSqliteStarterFiles,
   buildStudioPreviewClientScript,
   buildViteReactStarterFiles,
+  attachStudioAiHostRelay,
   createManagedPreviewDriver,
   createPracticePreviewBridge,
   createPrototypeAgentController,
   createPrototypeContainerRecovery,
+  createPrototypeRpcTabAgent,
   createPrototypeRuntimeSandbox,
   createStudioPrototypeModelClient,
+  createStudioRpcHostBridge,
   decodeSnapshotBinary,
   diffApplySandboxSnapshot,
   encodeSnapshotBinary,
@@ -99,12 +106,14 @@ import {
   shouldPersistPrototypeTurnOutcome,
   turnsToHistoryEntries,
   type ManagedPreviewDriver,
+  type ObservedRpcCallDoc,
   type PracticeJournal,
   type PracticeJournalStorePort,
   type PracticePreviewBridge,
   type PreviewDiagnosticsSnapshot,
   type PrototypeAgentController,
   type PrototypeContainerRecovery,
+  type PrototypeRpcTabAgent,
   type StudioPrototypeModelClient,
   type WorkspaceFileEntry,
 } from '@/lib/prototypes';
@@ -595,6 +604,161 @@ function PrototypeEditor({
     return () => window.removeEventListener('message', onMessage);
   }, []);
 
+  // Relay `window.studio.ai.generate` calls from the preview iframe to Studio's inference route
+  useEffect(() => {
+    const relay = attachStudioAiHostRelay({
+      endpoint: `${apiPath}/inference`,
+      getContentWindow: () => previewIframeRef.current?.contentWindow ?? null,
+      getPreviewOrigin: () => {
+        if (previewOriginRef.current) return previewOriginRef.current;
+        if (!previewUrlRef.current) return null;
+        try {
+          return new URL(previewUrlRef.current, window.location.origin).origin;
+        } catch {
+          return null;
+        }
+      },
+      fetchImpl: async (url, init) => {
+        const token = await auth().currentUser?.getIdToken();
+        if (!token) {
+          return new Response(
+            JSON.stringify({
+              error: { code: 'unauthenticated', message: 'Please sign in to Studio.' },
+            }),
+            { status: 401, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return fetch(url, {
+          ...init,
+          headers: {
+            ...(init.headers as Record<string, string> | undefined),
+            Authorization: `Bearer ${token}`,
+          },
+        });
+      },
+    });
+    return () => relay.dispose();
+  }, [apiPath]);
+
+  // Tab-side RPC session heartbeat, live `rpcCalls` listener, claim, bridge execution, and cleanup
+  useEffect(() => {
+    if (!previewUrl) return;
+
+    let activeStop: (() => void) | null = null;
+    let activeUid: string | null = null;
+    let disposed = false;
+
+    const detachActive = () => {
+      if (activeStop) {
+        activeStop();
+        activeStop = null;
+      }
+      activeUid = null;
+    };
+
+    const attachForUid = (uid: string) => {
+      if (disposed || activeUid === uid) return;
+      detachActive();
+      activeUid = uid;
+
+      let agent: PrototypeRpcTabAgent | null = null;
+      const rpcBridge = createStudioRpcHostBridge({
+        getContentWindow: () => previewIframeRef.current?.contentWindow ?? null,
+        getPreviewOrigin: () => {
+          if (previewOriginRef.current) return previewOriginRef.current;
+          if (!previewUrlRef.current) return null;
+          try {
+            return new URL(previewUrlRef.current, window.location.origin).origin;
+          } catch {
+            return null;
+          }
+        },
+        onMethodsChanged: (methods) => {
+          agent?.notifyMethodsChanged(methods);
+        },
+      });
+
+      agent = createPrototypeRpcTabAgent({
+        apiPath,
+        bridge: rpcBridge,
+        getIdToken: async () => (await auth().currentUser?.getIdToken()) ?? null,
+        subscribeCalls: (onCalls) => {
+          const callsQuery = query(
+            collection(db(), 'prototypes', id, 'rpcCalls'),
+            where('ownerUid', '==', uid),
+          );
+          return retryDeniedListener(
+            (onError) =>
+              onSnapshot(
+                callsQuery,
+                (snapshot) => {
+                  const calls: ObservedRpcCallDoc[] = snapshot.docs.map((doc) => {
+                    const data = doc.data() as Record<string, unknown>;
+                    const rawStatus = data.status;
+                    const status =
+                      rawStatus === 'pending' ||
+                      rawStatus === 'claimed' ||
+                      rawStatus === 'completed' ||
+                      rawStatus === 'error'
+                        ? rawStatus
+                        : 'error';
+                    const rawParams = data.params;
+                    const params =
+                      rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
+                        ? (rawParams as Record<string, unknown>)
+                        : {};
+                    return {
+                      id: doc.id,
+                      method: typeof data.method === 'string' ? data.method : '',
+                      params,
+                      status,
+                      expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : 0,
+                    };
+                  });
+                  onCalls(calls);
+                },
+                onError,
+              ),
+            () => {},
+            { retries: 4, delayMs: 400 },
+          );
+        },
+      });
+
+      const handlePageHide = () => {
+        agent?.sendDisconnectKeepalive();
+      };
+      window.addEventListener('pagehide', handlePageHide);
+      window.addEventListener('beforeunload', handlePageHide);
+
+      activeStop = () => {
+        window.removeEventListener('pagehide', handlePageHide);
+        window.removeEventListener('beforeunload', handlePageHide);
+        agent?.dispose();
+        rpcBridge.dispose();
+      };
+    };
+
+    const currentUid = auth().currentUser?.uid;
+    if (currentUid) {
+      attachForUid(currentUid);
+    }
+    const stopAuth = onAuthStateChanged(auth(), (nextUser) => {
+      if (disposed) return;
+      if (nextUser?.uid) {
+        attachForUid(nextUser.uid);
+      } else {
+        detachActive();
+      }
+    });
+
+    return () => {
+      disposed = true;
+      stopAuth();
+      detachActive();
+    };
+  }, [apiPath, id, previewUrl]);
+
   const appendLog = useCallback((chunk: string) => {
     setLogs((previous) => {
       const combined = previous + chunk;
@@ -777,6 +941,11 @@ function PrototypeEditor({
         }
 
         previewUrlRef.current = resolvedUrl;
+        try {
+          previewOriginRef.current = new URL(resolvedUrl, window.location.origin).origin;
+        } catch {
+          previewOriginRef.current = null;
+        }
         setPreviewUrl(resolvedUrl);
         setRuntimeStage('running');
         const counts = await client.resources().catch(() => null);

@@ -13,6 +13,12 @@ import { buildContainerPreviewClientScript } from '@inbrowser/driver';
  * 4. Practice-mode registry (`window.__driver = { probes, controllers, schemas }`),
  *    declarative parameter-table `requestAnimationFrame` policy runner (`window.__studioPractice`),
  *    and `postMessage` RPC responder (`mdmedia.prototype-practice-rpc` -> `mdmedia.prototype-practice-rpc-result`).
+ * 5. Studio AI bridge (`window.studio.ai.generate`) relaying stateless text inference requests
+ *    to the parent Studio window over `postMessage` (`mdmedia.prototype-studio-ai-request` ->
+ *    `mdmedia.prototype-studio-ai-response`).
+ * 6. Studio RPC bridge (`window.studio.rpc.register` / `unregister` + built-in `rpc.list`)
+ *    answering parent-originated method calls (`mdmedia.prototype-studio-rpc-request` ->
+ *    `mdmedia.prototype-studio-rpc-response`, change signal `mdmedia.prototype-studio-rpc-changed`).
  */
 export const STUDIO_PREVIEW_EXTRA_CLIENT_SCRIPT = `;(function () {
   if (typeof window === 'undefined') return;
@@ -1341,6 +1347,565 @@ export const STUDIO_PREVIEW_EXTRA_CLIENT_SCRIPT = `;(function () {
 
       replyErr(makePracticeError('UNKNOWN_PRACTICE_METHOD', 'Unsupported practice RPC method: ' + method));
     });
+  }
+  if (!window.__mdmediaStudioAiBridgeInstalled) {
+    window.__mdmediaStudioAiBridgeInstalled = true;
+    var studioNs = window.studio && typeof window.studio === 'object' ? window.studio : {};
+    var aiPending = new Map();
+    var aiSeq = 0;
+    var AI_REQUEST_CHANNEL = 'mdmedia.prototype-studio-ai-request';
+    var AI_RESPONSE_CHANNEL = 'mdmedia.prototype-studio-ai-response';
+    var AI_TIMEOUT_MS = 35000;
+
+    function makeStudioAiError(code, message, status) {
+      var err = new Error(message || 'Studio inference failed.');
+      err.name = 'StudioInferenceError';
+      err.code = code || 'inference_failed';
+      if (typeof status === 'number') err.status = status;
+      return err;
+    }
+
+    window.addEventListener('message', function (ev) {
+      if (!window.parent || window.parent === window) return;
+      if (!ev || ev.source !== window.parent) return;
+      var data = ev.data;
+      if (!data || typeof data !== 'object' || data.channel !== AI_RESPONSE_CHANNEL) return;
+      var requestId = typeof data.requestId === 'string' ? data.requestId : '';
+      if (!requestId) return;
+      var entry = aiPending.get(requestId);
+      if (!entry) return;
+      aiPending.delete(requestId);
+      clearTimeout(entry.timer);
+      if (
+        data.ok === true &&
+        data.data &&
+        typeof data.data.text === 'string' &&
+        typeof data.data.model === 'string'
+      ) {
+        entry.resolve({ text: data.data.text, model: data.data.model });
+        return;
+      }
+      var errObj = data.error && typeof data.error === 'object' ? data.error : null;
+      entry.reject(
+        makeStudioAiError(
+          errObj && typeof errObj.code === 'string' ? errObj.code : 'inference_failed',
+          errObj && typeof errObj.message === 'string' ? errObj.message : 'Studio inference failed.',
+          errObj && typeof errObj.status === 'number' ? errObj.status : undefined
+        )
+      );
+    });
+
+    studioNs.ai = {
+      generate: function (opts) {
+        if (!window.parent || window.parent === window || typeof window.parent.postMessage !== 'function') {
+          return Promise.reject(
+            makeStudioAiError('preview_only', 'Inference works only in the Studio preview.')
+          );
+        }
+        if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
+          return Promise.reject(
+            makeStudioAiError(
+              'invalid_inference_request',
+              'Pass an options object with a non-empty prompt string to window.studio.ai.generate().'
+            )
+          );
+        }
+        var payload = {};
+        var keys = Object.keys(opts);
+        for (var i = 0; i < keys.length; i++) {
+          var key = keys[i];
+          if (opts[key] !== undefined) {
+            if (typeof opts[key] === 'function' || typeof opts[key] === 'symbol') {
+              return Promise.reject(
+                makeStudioAiError(
+                  'invalid_inference_request',
+                  'Unsupported non-serializable field "' + key + '" in inference request.'
+                )
+              );
+            }
+            payload[key] = opts[key];
+          }
+        }
+        var requestId =
+          'sai_' + Date.now() + '_' + (++aiSeq) + '_' + Math.random().toString(36).slice(2, 8);
+        return new Promise(function (resolve, reject) {
+          var timer = setTimeout(function () {
+            if (!aiPending.has(requestId)) return;
+            aiPending.delete(requestId);
+            reject(
+              makeStudioAiError(
+                'inference_timeout',
+                'Inference request timed out waiting for Studio preview.',
+                504
+              )
+            );
+          }, AI_TIMEOUT_MS);
+          aiPending.set(requestId, { resolve: resolve, reject: reject, timer: timer });
+          try {
+            window.parent.postMessage(
+              {
+                channel: AI_REQUEST_CHANNEL,
+                requestId: requestId,
+                payload: payload,
+              },
+              '*'
+            );
+          } catch (postErr) {
+            aiPending.delete(requestId);
+            clearTimeout(timer);
+            if (postErr && postErr.name === 'DataCloneError') {
+              reject(
+                makeStudioAiError(
+                  'invalid_inference_request',
+                  'Inference request options must be JSON-serializable.'
+                )
+              );
+            } else {
+              reject(
+                makeStudioAiError('preview_only', 'Inference works only in the Studio preview.')
+              );
+            }
+          }
+        });
+      },
+    };
+    window.studio = studioNs;
+  }
+  if (!window.__mdmediaStudioRpcBridgeInstalled) {
+    window.__mdmediaStudioRpcBridgeInstalled = true;
+    var rpcStudioNs = window.studio && typeof window.studio === 'object' ? window.studio : {};
+    var RPC_REQUEST_CHANNEL = 'mdmedia.prototype-studio-rpc-request';
+    var RPC_RESPONSE_CHANNEL = 'mdmedia.prototype-studio-rpc-response';
+    var RPC_CHANGED_CHANNEL = 'mdmedia.prototype-studio-rpc-changed';
+    var RPC_NAME_RE = /^[A-Za-z][A-Za-z0-9._-]{0,63}$/;
+    var RPC_MAX_METHODS = 64;
+    var RPC_MAX_DESC_LEN = 500;
+    var RPC_MAX_PARAMS_BYTES = 64 * 1024;
+    var RPC_MAX_RESULT_BYTES = 256 * 1024;
+    var RPC_MAX_PROPS = 32;
+    function isForbiddenRpcKey(key) {
+      return key === '__proto__' || key === 'constructor' || key === 'prototype';
+    }
+    var RPC_ALLOWED_TYPES = {
+      string: true,
+      number: true,
+      integer: true,
+      boolean: true,
+      null: true,
+      array: true,
+      object: true,
+    };
+    var rpcRegistry = new Map();
+    var rpcEncoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+
+    function rpcUtf8ByteLength(str) {
+      if (rpcEncoder) return rpcEncoder.encode(str).byteLength;
+      var bytes = 0;
+      for (var i = 0; i < str.length; i++) {
+        var code = str.charCodeAt(i);
+        if (code <= 0x7f) bytes += 1;
+        else if (code <= 0x7ff) bytes += 2;
+        else if (code >= 0xd800 && code <= 0xdbff) { bytes += 4; i++; }
+        else bytes += 3;
+      }
+      return bytes;
+    }
+
+    function rpcIsPlainObj(v) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+      var proto = Object.getPrototypeOf(v);
+      return proto === Object.prototype || proto === null;
+    }
+
+    function makeRpcErr(code, message) {
+      var err = new Error(message || 'RPC error');
+      err.code = code;
+      return err;
+    }
+
+    function rpcCloneJson(value, maxBytes, tooLargeCode, invalidCode, label) {
+      var seen = [];
+      function walk(node, depth) {
+        if (depth > 32) {
+          throw makeRpcErr(invalidCode, label + ' exceeds maximum nesting depth.');
+        }
+        if (node === null || typeof node === 'string' || typeof node === 'boolean') return node;
+        if (typeof node === 'number') {
+          if (!Number.isFinite(node)) {
+            throw makeRpcErr(invalidCode, label + ' must not contain NaN or Infinity.');
+          }
+          return node;
+        }
+        if (typeof node === 'undefined') return null;
+        if (typeof node === 'bigint' || typeof node === 'function' || typeof node === 'symbol') {
+          throw makeRpcErr(invalidCode, label + ' must be JSON-serializable.');
+        }
+        if (typeof node === 'object') {
+          if (seen.indexOf(node) >= 0) {
+            throw makeRpcErr(invalidCode, label + ' contains a circular reference.');
+          }
+          seen.push(node);
+          try {
+            if (Array.isArray(node)) {
+              var arr = [];
+              for (var i = 0; i < node.length; i++) {
+                arr.push(node[i] === undefined ? null : walk(node[i], depth + 1));
+              }
+              return arr;
+            }
+            var proto = Object.getPrototypeOf(node);
+            if (proto !== Object.prototype && proto !== null) {
+              throw makeRpcErr(invalidCode, label + ' must contain plain JSON objects only.');
+            }
+            var obj = {};
+            var keys = Object.keys(node);
+            for (var k = 0; k < keys.length; k++) {
+              var key = keys[k];
+              if (isForbiddenRpcKey(key)) {
+                throw makeRpcErr(invalidCode, label + ' contains forbidden property name "' + key + '".');
+              }
+              var child = node[key];
+              if (child === undefined) continue;
+              obj[key] = walk(child, depth + 1);
+            }
+            return obj;
+          } finally {
+            seen.pop();
+          }
+        }
+        throw makeRpcErr(invalidCode, label + ' must be JSON-serializable.');
+      }
+      var clean = walk(value, 0);
+      var serialized = JSON.stringify(clean);
+      var byteLen = rpcUtf8ByteLength(serialized || 'null');
+      if (byteLen > maxBytes) {
+        throw makeRpcErr(
+          tooLargeCode,
+          label + ' exceeds the ' + Math.round(maxBytes / 1024) + ' KB limit (' + byteLen + ' bytes).'
+        );
+      }
+      return clean;
+    }
+
+    function normalizeParamsSchema(raw) {
+      if (raw === undefined || raw === null) {
+        return { type: 'object', properties: {}, required: [] };
+      }
+      if (!rpcIsPlainObj(raw)) {
+        throw makeRpcErr('invalid_rpc_schema', 'Method params schema must be an object.');
+      }
+      if (raw.type !== undefined && raw.type !== 'object') {
+        throw makeRpcErr('invalid_rpc_schema', 'Method params schema must have type "object".');
+      }
+      var props = {};
+      if (raw.properties !== undefined) {
+        if (!rpcIsPlainObj(raw.properties)) {
+          throw makeRpcErr('invalid_rpc_schema', 'Method params.properties must be an object.');
+        }
+        var pKeys = Object.keys(raw.properties);
+        if (pKeys.length > RPC_MAX_PROPS) {
+          throw makeRpcErr('invalid_rpc_schema', 'Method params schema allows at most ' + RPC_MAX_PROPS + ' properties.');
+        }
+        for (var i = 0; i < pKeys.length; i++) {
+          var pn = pKeys[i];
+          if (!pn || pn.length > 64 || isForbiddenRpcKey(pn)) {
+            throw makeRpcErr('invalid_rpc_schema', 'Invalid parameter property name "' + pn + '".');
+          }
+          var spec = raw.properties[pn];
+          if (!rpcIsPlainObj(spec)) {
+            throw makeRpcErr('invalid_rpc_schema', 'Property "' + pn + '" schema must be an object.');
+          }
+          var outSpec = {};
+          if (spec.type !== undefined) {
+            if (typeof spec.type !== 'string' || !__hasOwnProp.call(RPC_ALLOWED_TYPES, spec.type)) {
+              throw makeRpcErr('invalid_rpc_schema', 'Unsupported schema type "' + String(spec.type) + '" for "' + pn + '".');
+            }
+            outSpec.type = spec.type;
+          }
+          if (typeof spec.description === 'string' && spec.description.trim()) {
+            outSpec.description = spec.description.trim().slice(0, 200);
+          }
+          if (spec.enum !== undefined) {
+            if (!Array.isArray(spec.enum) || spec.enum.length === 0 || spec.enum.length > 32) {
+              throw makeRpcErr('invalid_rpc_schema', 'Property "' + pn + '".enum must be a non-empty array of up to 32 primitives.');
+            }
+            var copiedEnum = [];
+            for (var ei = 0; ei < spec.enum.length; ei++) {
+              var ev = spec.enum[ei];
+              if (
+                ev !== null &&
+                typeof ev !== 'string' &&
+                typeof ev !== 'boolean' &&
+                !(typeof ev === 'number' && Number.isFinite(ev))
+              ) {
+                throw makeRpcErr('invalid_rpc_schema', 'Property "' + pn + '".enum entries must be JSON primitives.');
+              }
+              copiedEnum.push(ev);
+            }
+            outSpec.enum = copiedEnum;
+          }
+          props[pn] = outSpec;
+        }
+      }
+      var req = [];
+      if (raw.required !== undefined) {
+        if (!Array.isArray(raw.required)) {
+          throw makeRpcErr('invalid_rpc_schema', 'Method params.required must be an array of strings.');
+        }
+        for (var r = 0; r < raw.required.length; r++) {
+          var rk = raw.required[r];
+          if (typeof rk !== 'string' || !rk || rk.length > 64 || isForbiddenRpcKey(rk)) {
+            throw makeRpcErr('invalid_rpc_schema', 'Method params.required entries must be valid property names.');
+          }
+          if (req.indexOf(rk) < 0) req.push(rk);
+        }
+      }
+      var result = { type: 'object', properties: props, required: req };
+      if (typeof raw.additionalProperties === 'boolean') {
+        result.additionalProperties = raw.additionalProperties;
+      }
+      return result;
+    }
+
+    function matchesType(val, type) {
+      if (type === 'string') return typeof val === 'string';
+      if (type === 'number') return typeof val === 'number' && Number.isFinite(val);
+      if (type === 'integer') return typeof val === 'number' && Number.isInteger(val);
+      if (type === 'boolean') return typeof val === 'boolean';
+      if (type === 'null') return val === null;
+      if (type === 'array') return Array.isArray(val);
+      if (type === 'object') return rpcIsPlainObj(val);
+      return false;
+    }
+
+    function validateGuestParams(schema, rawParams) {
+      var input = rawParams === undefined || rawParams === null ? {} : rawParams;
+      if (!rpcIsPlainObj(input)) {
+        throw makeRpcErr('invalid_rpc_params', 'RPC params must be a JSON object.');
+      }
+      var clean = rpcCloneJson(
+        input,
+        RPC_MAX_PARAMS_BYTES,
+        'rpc_params_too_large',
+        'invalid_rpc_params',
+        'RPC params'
+      );
+      if (!schema) return clean;
+      var required = Array.isArray(schema.required) ? schema.required : [];
+      for (var i = 0; i < required.length; i++) {
+        var reqKey = required[i];
+        if (!__hasOwnProp.call(clean, reqKey) || clean[reqKey] === undefined) {
+          throw makeRpcErr('invalid_rpc_params', 'Missing required parameter "' + reqKey + '".');
+        }
+      }
+      var props = schema.properties || {};
+      var keys = Object.keys(clean);
+      for (var j = 0; j < keys.length; j++) {
+        var key = keys[j];
+        if (!__hasOwnProp.call(props, key)) {
+          if (schema.additionalProperties === false) {
+            throw makeRpcErr('invalid_rpc_params', 'Unexpected parameter "' + key + '".');
+          }
+          continue;
+        }
+        var spec = props[key];
+        var val = clean[key];
+        if (spec.type && !matchesType(val, spec.type)) {
+          throw makeRpcErr('invalid_rpc_params', 'Parameter "' + key + '" must be of type ' + spec.type + '.');
+        }
+        if (spec.enum) {
+          var enumMatch = false;
+          for (var ei = 0; ei < spec.enum.length; ei++) {
+            if (Object.is(spec.enum[ei], val)) {
+              enumMatch = true;
+              break;
+            }
+          }
+          if (!enumMatch) {
+            throw makeRpcErr('invalid_rpc_params', 'Parameter "' + key + '" has an unsupported enum value.');
+          }
+        }
+      }
+      return clean;
+    }
+
+    function listRpcDescriptors() {
+      var list = [];
+      rpcRegistry.forEach(function (entry) {
+        list.push({
+          name: entry.name,
+          description: entry.description,
+          params: JSON.parse(JSON.stringify(entry.params)),
+        });
+      });
+      return list;
+    }
+
+    function notifyRpcChanged() {
+      try {
+        if (window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {
+          window.parent.postMessage(
+            {
+              channel: RPC_CHANGED_CHANNEL,
+              methods: listRpcDescriptors(),
+            },
+            '*'
+          );
+        }
+      } catch (_) {}
+    }
+
+    window.addEventListener('message', function (ev) {
+      if (!window.parent || window.parent === window) return;
+      if (!ev || ev.source !== window.parent) return;
+      var data = ev.data;
+      if (!data || typeof data !== 'object' || data.channel !== RPC_REQUEST_CHANNEL) return;
+      var requestId = typeof data.requestId === 'string' ? data.requestId : '';
+      if (!requestId || requestId.length > 128) return;
+      var method = typeof data.method === 'string' ? data.method.trim() : '';
+
+      function replyOk(result) {
+        try {
+          window.parent.postMessage(
+            {
+              channel: RPC_RESPONSE_CHANNEL,
+              requestId: requestId,
+              ok: true,
+              result: result,
+            },
+            '*'
+          );
+        } catch (_) {}
+      }
+
+      function replyErr(code, message) {
+        try {
+          window.parent.postMessage(
+            {
+              channel: RPC_RESPONSE_CHANNEL,
+              requestId: requestId,
+              ok: false,
+              error: {
+                code: String(code || 'rpc_handler_error').slice(0, 64),
+                message: String(message || 'RPC call failed.').slice(0, 1000),
+              },
+            },
+            '*'
+          );
+        } catch (_) {}
+      }
+
+      if (method === 'rpc.list') {
+        replyOk({ methods: listRpcDescriptors() });
+        return;
+      }
+
+      var entry = rpcRegistry.get(method);
+      if (!entry) {
+        replyErr('rpc_method_not_found', 'Unknown RPC method "' + method + '".');
+        return;
+      }
+
+      var validatedParams;
+      try {
+        validatedParams = validateGuestParams(entry.params, data.params);
+      } catch (validationErr) {
+        replyErr(
+          (validationErr && validationErr.code) || 'invalid_rpc_params',
+          validationErr && validationErr.message ? validationErr.message : 'Invalid RPC params.'
+        );
+        return;
+      }
+
+      Promise.resolve()
+        .then(function () {
+          return entry.handler(validatedParams);
+        })
+        .then(
+          function (rawResult) {
+            try {
+              var safeResult = rpcCloneJson(
+                rawResult === undefined ? null : rawResult,
+                RPC_MAX_RESULT_BYTES,
+                'rpc_result_too_large',
+                'rpc_invalid_result',
+                'RPC result'
+              );
+              replyOk(safeResult);
+            } catch (resErr) {
+              replyErr(
+                (resErr && resErr.code) || 'rpc_invalid_result',
+                resErr && resErr.message ? resErr.message : 'RPC handler returned an invalid JSON result.'
+              );
+            }
+          },
+          function (handlerErr) {
+            var msg =
+              handlerErr && typeof handlerErr === 'object' && typeof handlerErr.message === 'string' && handlerErr.message
+                ? handlerErr.message
+                : String(handlerErr || 'RPC handler threw an error.');
+            replyErr('rpc_handler_error', msg);
+          }
+        );
+    });
+
+    rpcStudioNs.rpc = {
+      register: function (name, meta, handler) {
+        var cleanName = typeof name === 'string' ? name.trim() : '';
+        if (!cleanName || !RPC_NAME_RE.test(cleanName)) {
+          throw makeRpcErr(
+            'invalid_rpc_method',
+            'RPC method name must start with a letter and use at most 64 alphanumeric, ".", "_", or "-" characters.'
+          );
+        }
+        if (cleanName === 'rpc.list' || cleanName.indexOf('rpc.') === 0) {
+          throw makeRpcErr(
+            'invalid_rpc_method',
+            'RPC method name "' + cleanName + '" uses the reserved "rpc." prefix.'
+          );
+        }
+        if (typeof handler !== 'function') {
+          throw makeRpcErr(
+            'invalid_rpc_method',
+            'RPC method "' + cleanName + '" requires a handler function.'
+          );
+        }
+        var desc =
+          meta && typeof meta === 'object' && typeof meta.description === 'string'
+            ? meta.description.trim()
+            : '';
+        if (!desc || desc.length > RPC_MAX_DESC_LEN) {
+          throw makeRpcErr(
+            'invalid_rpc_method',
+            'RPC method "' + cleanName + '" requires a description (1-' + RPC_MAX_DESC_LEN + ' chars).'
+          );
+        }
+        if (!rpcRegistry.has(cleanName) && rpcRegistry.size >= RPC_MAX_METHODS) {
+          throw makeRpcErr(
+            'too_many_rpc_methods',
+            'At most ' + RPC_MAX_METHODS + ' RPC methods may be registered per prototype.'
+          );
+        }
+        var schema = normalizeParamsSchema(meta ? meta.params : undefined);
+        var record = { name: cleanName, description: desc, params: schema, handler: handler };
+        rpcRegistry.set(cleanName, record);
+        notifyRpcChanged();
+        return function () {
+          if (rpcRegistry.get(cleanName) === record) {
+            rpcRegistry.delete(cleanName);
+            notifyRpcChanged();
+          }
+        };
+      },
+      unregister: function (name) {
+        var cleanName = typeof name === 'string' ? name.trim() : '';
+        if (!cleanName || cleanName === 'rpc.list') return false;
+        var deleted = rpcRegistry.delete(cleanName);
+        if (deleted) notifyRpcChanged();
+        return deleted;
+      },
+    };
+    window.studio = rpcStudioNs;
   }
 })();`;
 

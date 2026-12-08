@@ -1053,6 +1053,105 @@ export function cn(...inputs: ClassValue[]): string {
 }
 `;
 
+  const studioTs = `/**
+ * Typed convenience wrapper around the Studio preview runtime global
+ * (\`window.studio\`). The global is injected directly into every preview,
+ * so prototypes may also call \`window.studio.ai.generate(...)\` without
+ * importing this file.
+ */
+
+export type StudioAiModel =
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.5-flash-lite'
+  | 'gemini-4-neon';
+
+export interface StudioAiGenerateOptions {
+  prompt: string;
+  system?: string;
+  json?: boolean;
+  model?: StudioAiModel;
+}
+
+export interface StudioAiGenerateResult {
+  text: string;
+  model: StudioAiModel;
+}
+
+export interface StudioRpcParamProperty {
+  type?: 'string' | 'number' | 'integer' | 'boolean' | 'null' | 'array' | 'object';
+  description?: string;
+  enum?: readonly (string | number | boolean | null)[];
+}
+
+export interface StudioRpcParamsSchema {
+  type: 'object';
+  properties?: Record<string, StudioRpcParamProperty>;
+  required?: string[];
+  additionalProperties?: boolean;
+}
+
+export interface StudioRpcMethodMeta {
+  description: string;
+  params?: StudioRpcParamsSchema;
+}
+
+export type StudioRpcHandler<TParams = Record<string, unknown>, TResult = unknown> = (
+  params: TParams,
+) => TResult | Promise<TResult>;
+
+export interface StudioPreviewGlobal {
+  ai?: {
+    generate(options: StudioAiGenerateOptions): Promise<StudioAiGenerateResult>;
+  };
+  rpc?: {
+    register<TParams = Record<string, unknown>, TResult = unknown>(
+      name: string,
+      meta: StudioRpcMethodMeta,
+      handler: StudioRpcHandler<TParams, TResult>,
+    ): () => void;
+    unregister(name: string): boolean;
+  };
+}
+
+declare global {
+  interface Window {
+    studio?: StudioPreviewGlobal;
+  }
+}
+
+export function generateText(
+  options: StudioAiGenerateOptions,
+): Promise<StudioAiGenerateResult> {
+  const ai = typeof window !== 'undefined' ? window.studio?.ai : undefined;
+  if (!ai || typeof ai.generate !== 'function') {
+    return Promise.reject(
+      new Error('Inference works only in the Studio preview.'),
+    );
+  }
+  return ai.generate(options);
+}
+
+export function registerRpcMethod<TParams = Record<string, unknown>, TResult = unknown>(
+  name: string,
+  meta: StudioRpcMethodMeta,
+  handler: StudioRpcHandler<TParams, TResult>,
+): () => void {
+  const rpc = typeof window !== 'undefined' ? window.studio?.rpc : undefined;
+  if (!rpc || typeof rpc.register !== 'function') {
+    return () => {};
+  }
+  return rpc.register(name, meta, handler);
+}
+
+export function unregisterRpcMethod(name: string): boolean {
+  const rpc = typeof window !== 'undefined' ? window.studio?.rpc : undefined;
+  if (!rpc || typeof rpc.unregister !== 'function') {
+    return false;
+  }
+  return rpc.unregister(name);
+}
+`;
+
   const mainTsx = `import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { defineConfig, install } from '@twind/core';
@@ -1243,6 +1342,7 @@ body {
     '/workspace/vite.config.mjs': viteConfig,
     '/workspace/index.html': indexHtml,
     '/workspace/src/lib/utils.ts': utilsTs,
+    '/workspace/src/lib/studio.ts': studioTs,
     '/workspace/src/main.tsx': mainTsx,
     '/workspace/src/App.tsx': appTsx,
     '/workspace/src/style.css': styleCss,
