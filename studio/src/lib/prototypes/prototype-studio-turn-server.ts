@@ -193,6 +193,7 @@ export function createInMemoryPrototypeTurnStore(
         assistantText: String(body.assistantText ?? existing?.assistantText ?? ''),
         status: (body.status as PrototypeTurnRecord['status']) ?? existing?.status ?? 'completed',
         model: (body.model as ChatModelName | null) ?? existing?.model ?? null,
+        ...((body.autoModel ?? existing?.autoModel) === true ? { autoModel: true } : {}),
         effort: (body.effort as ChatEffortLevel | null) ?? existing?.effort ?? null,
         interactionId:
           typeof body.interactionId === 'string'
@@ -287,6 +288,8 @@ export interface RunPrototypeStudioTurnParams {
   origin: string;
   signal: AbortSignal;
   model?: string;
+  /** True when Auto model chose `model`; recorded on the turn. */
+  autoModel?: boolean;
   effort?: ChatEffortLevel | null;
   chatStore?: ChatStorePort;
   prototypeTurnStore?: PrototypeTurnStorePort;
@@ -452,6 +455,7 @@ export async function runPrototypeStudioTurn(
       assistantText: assistantText.trim(),
       status,
       model: normalizedModel,
+      ...(params.autoModel ? { autoModel: true } : {}),
       effort,
       interactionId: finalInteractionId,
       slashCommand: effectiveSlash,

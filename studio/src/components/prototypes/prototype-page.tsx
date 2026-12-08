@@ -809,7 +809,7 @@ function PrototypeEditor({
 
       // With Auto model, pick once here and keep that model for every step of
       // the turn. A turn that is being resumed keeps the model it started with.
-      const { model: chosenModel } = await resolvePrototypeTurnModel({
+      const { model: chosenModel, routing: turnRouting } = await resolvePrototypeTurnModel({
         autoModel: autoModelRef.current && !existingPendingTurnId,
         fallbackModel: explicitModelRef.current ?? modelRef.current,
         fetchApi: studioFetch,
@@ -820,6 +820,13 @@ function PrototypeEditor({
         chosenModel,
         explicitEffortRef.current ?? effortRef.current,
       );
+      // A resumed turn was routed when it was created; keep showing that.
+      const autoRouted =
+        turnRouting !== null ||
+        Boolean(
+          existingPendingTurnId &&
+            turnsRef.current.find((item) => item.id === existingPendingTurnId)?.autoModel,
+        );
       modelClient.setModelConfig({
         model: chosenModel,
         effort: chosenEffort,
@@ -859,6 +866,7 @@ function PrototypeEditor({
         existingTurnId: existingPendingTurnId ?? null,
         startedAt: runStartedAt,
         executionMode: resolvedMode,
+        autoRoutedModel: autoRouted ? chosenModel : null,
         userPrompt: promptText,
         ...(turnReferences && turnReferences.length > 0
           ? { references: turnReferences }
@@ -996,6 +1004,7 @@ function PrototypeEditor({
             status,
             executionMode: resolvedMode,
             model: stepMeta?.resolvedModel ?? chosenModel,
+            ...(autoRouted ? { autoModel: true } : {}),
             effort: stepMeta?.resolvedEffort ?? chosenEffort,
             interactionId: modelClient.getLastInteractionId(),
             thoughtSummary: outcome.thoughtSummary,
@@ -1076,7 +1085,7 @@ function PrototypeEditor({
       if (runningTurnLockRef.current) return;
       runningTurnLockRef.current = true;
 
-      const { model: chosenModel } = await resolvePrototypeTurnModel({
+      const { model: chosenModel, routing: turnRouting } = await resolvePrototypeTurnModel({
         autoModel: autoModelRef.current,
         fallbackModel: explicitModelRef.current ?? modelRef.current,
         fetchApi: studioFetch,
@@ -1094,6 +1103,7 @@ function PrototypeEditor({
       setActiveRun({
         existingTurnId: null,
         startedAt: Date.now(),
+        autoRoutedModel: turnRouting ? chosenModel : null,
         userPrompt: promptText,
         slashCommand,
         ...(turnReferences && turnReferences.length > 0
@@ -1121,6 +1131,7 @@ function PrototypeEditor({
               ? { references: turnReferences }
               : {}),
             model: chosenModel,
+            ...(turnRouting ? { autoModel: true } : {}),
             effort: chosenEffort,
           }),
           signal: controller.signal,

@@ -162,6 +162,7 @@ export function PrototypeListPage() {
         body: JSON.stringify({
           prompt: effectivePrompt,
           model: turnModel.model,
+          ...(turnModel.routing ? { autoModel: true } : {}),
           effort: explicitEffort ?? effort,
           ...(refsToSend ? { references: refsToSend } : {}),
         }),

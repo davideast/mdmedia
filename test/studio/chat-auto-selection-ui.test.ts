@@ -3,7 +3,8 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import React, { createElement, type ReactElement } from "react";
-import { ChatRoutingNote } from "../../studio/src/components/chat/chat-routing-note";
+import { AutoModelNote, ChatRoutingNote } from "../../studio/src/components/chat/chat-routing-note";
+import { ChatThoughtText } from "../../studio/src/components/chat/chat-thought-disclosure";
 import {
   AUTO_CHAT_MODEL_OPTION,
   CHAT_MODELS,
@@ -144,5 +145,47 @@ describe("ChatRoutingNote", () => {
         createElement(ChatRoutingNote, { message: { model: "gemini-4-neon", routing: null } }),
       ),
     ).toBe("");
+  });
+});
+
+describe("AutoModelNote", () => {
+  it("names the model Auto model picked for a builder turn", () => {
+    const html = renderToStaticMarkup(
+      createElement(AutoModelNote, { autoModel: true, model: "gemini-3.8-flash" }),
+    );
+    expect(html).toContain("data-chat-routing-note");
+    expect(html).toContain("Auto · gemini-3.8-flash");
+  });
+
+  it("renders nothing for a hand-picked model or an unknown model", () => {
+    for (const props of [
+      { autoModel: false, model: "gemini-3.8-flash" },
+      { autoModel: undefined, model: "gemini-3.8-flash" },
+      { autoModel: true, model: null },
+    ]) {
+      expect(renderToStaticMarkup(createElement(AutoModelNote, props))).toBe("");
+    }
+  });
+});
+
+describe("ChatThoughtText", () => {
+  const thought =
+    "**Eliminating Unnecessary Colors**\n\nI'm unifying the color scheme.\n\n- remove `bg-amber`\n- keep the *dark* palette";
+
+  it("renders thought summaries as markdown, not as raw markup", () => {
+    const html = renderToStaticMarkup(createElement(ChatThoughtText, { text: thought }));
+    expect(html).not.toContain("**");
+    expect(html).toMatch(/<strong[^>]*>Eliminating Unnecessary Colors<\/strong>/);
+    expect(html).toContain("unifying the color scheme.");
+    expect(html).toContain("<li");
+    expect(html).toMatch(/<code[^>]*>bg-amber<\/code>/);
+    expect(html).toMatch(/<em[^>]*>dark<\/em>/);
+  });
+
+  it("keeps the quiet thought type and plain text unchanged", () => {
+    const html = renderToStaticMarkup(createElement(ChatThoughtText, { text: "Checking the timeline." }));
+    expect(html).toContain("text-xs");
+    expect(html).toContain("text-ink-muted");
+    expect(html).toContain("Checking the timeline.");
   });
 });

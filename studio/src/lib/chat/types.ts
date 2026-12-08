@@ -264,7 +264,12 @@ export function formatChatRoutingLabel(
   message: Pick<StoredChatMessage, 'model' | 'routing'>,
 ): string | null {
   if (message.routing?.mode !== AUTO_CHAT_MODEL) return null;
-  return `Auto · ${message.model ?? 'default model'}`;
+  return formatAutoModelLabel(message.model ?? 'default model');
+}
+
+/** The quiet label naming the model that Auto model chose. */
+export function formatAutoModelLabel(model: string): string {
+  return `Auto · ${model}`;
 }
 
 /** One-sentence explanation of a routing record, used as the label's tooltip. */

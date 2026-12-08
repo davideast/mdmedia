@@ -31,6 +31,7 @@ import {
 import { ChatReferenceChip } from '@/components/chat/chat-reference-chip';
 import { ChatReferencePopover } from '@/components/chat/chat-reference-popover';
 import { ChatSlashPopover } from '@/components/chat/chat-slash-popover';
+import { AutoModelNote } from '@/components/chat/chat-routing-note';
 import { ChatThoughtDisclosure } from '@/components/chat/chat-thought-disclosure';
 import { useOptionalChat } from '@/components/chat/chat-provider';
 import { useChatMessageNarration } from '@/components/chat/use-chat-message-narration';
@@ -67,6 +68,8 @@ export interface ActivePrototypeRunState {
   existingTurnId?: string | null;
   startedAt?: number;
   executionMode?: PrototypeResolvedExecutionMode;
+  /** The model Auto model picked for this run; null when the model was picked by hand. */
+  autoRoutedModel?: string | null;
   userPrompt: string;
   references?: ChatEntityReference[];
   slashCommand?: SlashCommandId | null;
@@ -564,6 +567,8 @@ function ActiveRunBody({
           {run.errorMessage}
         </p>
       ) : null}
+
+      <AutoModelNote autoModel={Boolean(run.autoRoutedModel)} model={run.autoRoutedModel} />
     </div>
   );
 }
@@ -929,6 +934,8 @@ export function PrototypePromptThread({
                           {turn.errorMessage}
                         </p>
                       ) : null}
+
+                      <AutoModelNote autoModel={turn.autoModel} model={turn.model} />
 
                       {turn.checkpointId ? (
                         <div className="flex items-center gap-2">
