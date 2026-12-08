@@ -91,6 +91,19 @@ service cloud.firestore {
       match /turns/{turnId} {
         allow read, write: if false;
       }
+
+      // Live RPC tab heartbeats are managed strictly server-side with the Admin SDK.
+      match /rpcSessions/{tabId} {
+        allow read, write: if false;
+      }
+
+      // Short-lived RPC call records for open prototype tabs. Every write goes
+      // through /api/v1/prototypes/{id}/rpc* with the Admin SDK; the owner's
+      // tab listens live with where('ownerUid', '==', uid).
+      match /rpcCalls/{callId} {
+        allow get, list: if isAllowlisted() && isOwner(resource.data.ownerUid);
+        allow write: if false;
+      }
     }
 
     match /trees/{treeId} {
