@@ -7,15 +7,23 @@ import type { Interactions } from '@google/genai';
 import { hasScope, type Caller } from '../../api-auth';
 import { ACTION_TOOLS } from './action-tools';
 import { CONTEXT_TOOLS } from './context-tools';
+import { PROTOTYPE_RPC_CHAT_TOOLS } from './prototype-rpc-tools';
 import type { ChatToolContext, ChatToolDefinition, ChatToolOutcome } from './types';
 
 export { ACTION_TOOLS } from './action-tools';
 export { CONTEXT_TOOLS } from './context-tools';
+export {
+  PROTOTYPE_RPC_CHAT_TOOLS,
+  callPrototypeRpcMethodTool,
+  listPrototypeRpcMethodsTool,
+  setPrototypeRpcToolsDepsForTests,
+} from './prototype-rpc-tools';
 export * from './types';
 
 export const CHAT_TOOLS: readonly ChatToolDefinition<any, any>[] = [
   ...CONTEXT_TOOLS,
   ...ACTION_TOOLS,
+  ...PROTOTYPE_RPC_CHAT_TOOLS,
 ];
 
 const TOOLS_BY_NAME = new Map<string, ChatToolDefinition<any, any>>(
