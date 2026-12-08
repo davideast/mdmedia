@@ -66,9 +66,9 @@ describe('Studio Chat model selection (a real model, or auto)', () => {
   });
 
   it('labels the composer trigger for auto with the chosen effort', () => {
-    expect(formatChatSelectionLabel('auto', 'auto')).toBe('Auto');
-    expect(formatChatSelectionLabel('auto', 'high')).toBe('Auto · High');
-    expect(formatChatSelectionLabel('auto', 'minimal')).toBe('Auto · Minimal');
+    expect(formatChatSelectionLabel('auto', 'auto')).toBe('Auto model');
+    expect(formatChatSelectionLabel('auto', 'high')).toBe('Auto model · High');
+    expect(formatChatSelectionLabel('auto', 'minimal')).toBe('Auto model · Minimal');
     expect(formatChatSelectionLabel('gemini-4-neon', 'minimal')).toBe('gemini-4-neon · Low');
   });
 });

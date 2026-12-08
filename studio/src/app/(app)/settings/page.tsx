@@ -347,7 +347,7 @@ export default function SettingsPage() {
 
           <Row
             label="Chat model"
-            hint="Model used across chat turns and tool calls. Auto picks one for each message."
+            hint="Model used across chat turns and tool calls. Auto model picks one for each message."
             htmlFor="chat-model"
           >
             <Select

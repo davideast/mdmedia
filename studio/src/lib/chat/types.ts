@@ -184,9 +184,10 @@ export const AUTO_CHAT_MODEL_OPTION: {
   hint: string;
 } = {
   value: AUTO_CHAT_MODEL,
-  label: 'Auto',
-  shortLabel: 'Auto',
-  hint: 'Picks a model for each message',
+  // Named "Auto model" so it is not mistaken for the Auto reasoning effort.
+  label: 'Auto model',
+  shortLabel: 'Auto model',
+  hint: 'Studio picks the model for each message',
 };
 
 export function isChatModelSelection(value: unknown): value is ChatModelSelection {
@@ -263,7 +264,7 @@ export function formatChatRoutingLabel(
   message: Pick<StoredChatMessage, 'model' | 'routing'>,
 ): string | null {
   if (message.routing?.mode !== AUTO_CHAT_MODEL) return null;
-  return `${AUTO_CHAT_MODEL_OPTION.label} · ${message.model ?? 'default model'}`;
+  return `Auto · ${message.model ?? 'default model'}`;
 }
 
 /** One-sentence explanation of a routing record, used as the label's tooltip. */

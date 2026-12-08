@@ -59,14 +59,14 @@ describe("Auto in the chat model picker", () => {
     expect(CHAT_MODEL_SELECTIONS.slice(1)).toEqual([...CHAT_MODELS]);
     expect((CHAT_MODELS as readonly string[]).includes("auto")).toBe(false);
     expect(CHAT_MODEL_OPTIONS.some((opt) => (opt.value as string) === "auto")).toBe(false);
-    expect(AUTO_CHAT_MODEL_OPTION.label).toBe("Auto");
+    expect(AUTO_CHAT_MODEL_OPTION.label).toBe("Auto model");
     expect(DEFAULT_CHAT_MODEL).not.toBe("auto");
     expect(DEFAULT_SETTINGS.chatModelSelection).toBe(DEFAULT_CHAT_MODEL);
   });
 
   it("labels the composer trigger for auto and leaves model labels unchanged", () => {
-    expect(formatChatSelectionLabel("auto", "auto")).toBe("Auto");
-    expect(formatChatSelectionLabel("auto", "high")).toBe("Auto · High");
+    expect(formatChatSelectionLabel("auto", "auto")).toBe("Auto model");
+    expect(formatChatSelectionLabel("auto", "high")).toBe("Auto model · High");
     for (const model of CHAT_MODELS) {
       expect(formatChatSelectionLabel(model, "medium")).toBe(
         formatChatSelectorLabel(model, "medium"),
