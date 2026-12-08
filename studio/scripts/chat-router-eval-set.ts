@@ -15,6 +15,8 @@ export interface RouterEvalCase {
   tools: boolean;
   referenceKinds?: readonly string[];
   slashCommand?: string;
+  /** Defaults to Studio Chat. Prototype builder turns always use tools. */
+  surface?: 'chat' | 'prototype';
 }
 
 export const ROUTER_EVAL_SET: readonly RouterEvalCase[] = [
@@ -66,4 +68,24 @@ export const ROUTER_EVAL_SET: readonly RouterEvalCase[] = [
   { text: 'Audit my library for duplicate or near-duplicate images and videos and recommend what to delete, grouped by project', reasoning: 'complex', tools: true },
   { text: 'Rewrite this whole script for a younger audience, keep every factual claim intact, and flag any claim you could not verify from the analysis', reasoning: 'complex', tools: true, referenceKinds: ['tree-doc', 'analysis'] },
   { text: 'Walk me through the trade-offs between shooting in log versus a baked-in look for a small documentary crew, and recommend a workflow for each budget level', reasoning: 'complex', tools: false },
+
+  // Prototype builder: tiny tweaks and questions.
+  { surface: 'prototype', text: 'make the heading say Split the bill', reasoning: 'light', tools: true },
+  { surface: 'prototype', text: 'change the button colour to blue', reasoning: 'light', tools: true },
+  { surface: 'prototype', text: 'what does the plus button do?', reasoning: 'light', tools: true },
+
+  // Prototype builder: one contained feature or fix.
+  { surface: 'prototype', text: 'add a dark mode toggle', reasoning: 'ordinary', tools: true },
+  { surface: 'prototype', text: 'add a field for a custom tip percentage', reasoning: 'ordinary', tools: true },
+  { surface: 'prototype', text: 'fix the bug where the total shows NaN when the bill is empty', reasoning: 'ordinary', tools: true },
+  { surface: 'prototype', text: 'a simple tip calculator', reasoning: 'ordinary', tools: true },
+  { surface: 'prototype', text: 'add a reset button that clears all fields', reasoning: 'ordinary', tools: true },
+
+  // Prototype builder: multi-feature builds, wide changes, unclear bugs.
+  { surface: 'prototype', text: 'build a kanban board with drag and drop, columns I can rename, and saving to local storage', reasoning: 'complex', tools: true },
+  { surface: 'prototype', text: 'make a platformer game with a player that jumps, moving platforms, coins and a score, with three levels', reasoning: 'complex', tools: true },
+  { surface: 'prototype', text: "build a quiz app from this video's analysis with scoring, a timer per question, a results screen and a review mode", reasoning: 'complex', tools: true, referenceKinds: ['analysis'] },
+  { surface: 'prototype', text: 'refactor the app into separate components and add routing between a list view and a detail view, keeping all existing state', reasoning: 'complex', tools: true },
+  { surface: 'prototype', text: "the preview is blank after my last change and I don't know why, find and fix it", reasoning: 'complex', tools: true },
+  { surface: 'prototype', text: 'build a budgeting app with categories, monthly charts and CSV import', reasoning: 'complex', tools: true },
 ];

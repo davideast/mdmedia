@@ -88,6 +88,11 @@ export function setChatTurnClientsForTests(clients: ChatTurnClients | null): voi
   chatTurnClientsForTests = clients;
 }
 
+/** The Decisions client to route with: the test override if set, else the environment's. */
+export function resolveChatDecisionsClient(): ChatDecisionsClient {
+  return chatTurnClientsForTests?.decisionsClient ?? defaultDecisionsClient();
+}
+
 export function computeSlashStepToolChoice(
   stepIndex: number,
   slashCommand: SlashCommandId | null | undefined,
@@ -544,9 +549,7 @@ export async function runChatTurn(params: RunChatTurnParams): Promise<RunChatTur
     // thread, and cannot fail the turn: any problem resolves to the default model.
     const outcome = await routeChatModel({
       client:
-        params.decisionsClient ??
-        chatTurnClientsForTests?.decisionsClient ??
-        defaultDecisionsClient(),
+        params.decisionsClient ?? resolveChatDecisionsClient(),
       input: {
         text: effectiveUserText || params.text,
         referenceKinds: (params.references ?? []).map((reference) => reference.kind),

@@ -104,8 +104,10 @@ export interface PrototypePromptThreadProps {
   model: ChatModelName;
   effort: ChatEffortLevel;
   defaultDriveMode?: boolean;
+  autoModel?: boolean;
   onModelChange: (next: ChatModelName) => void;
   onEffortChange: (next: ChatEffortLevel) => void;
+  onAutoModelChange?: (next: boolean) => void;
   onSendPrompt: (prompt: string, options?: SendPrototypePromptOptions) => void;
   onStopRun: () => void;
   onRestoreTurn: (turn: PrototypeTurnRecord) => void;
@@ -579,6 +581,8 @@ export function PrototypePromptThread({
   model,
   effort,
   defaultDriveMode = false,
+  autoModel,
+  onAutoModelChange,
   onModelChange,
   onEffortChange,
   onSendPrompt,
@@ -1173,6 +1177,8 @@ export function PrototypePromptThread({
                 effort={effort}
                 onModelChange={onModelChange}
                 onEffortChange={onEffortChange}
+                autoModel={autoModel}
+                onAutoModelChange={onAutoModelChange}
                 side="top"
                 disabled={isRunning}
               />

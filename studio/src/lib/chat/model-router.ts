@@ -127,22 +127,60 @@ export function createFetchDecisionsClient(options: FetchDecisionsClientOptions)
 // Request
 // ---------------------------------------------------------------------------
 
+/** Where the message was sent. Each surface has its own wording for the questions. */
+export type ChatRoutingSurface = 'chat' | 'prototype';
+
 /** What routing is allowed to see: the latest message, not the thread. */
 export interface ChatRoutingInput {
   text: string;
   /** Kinds of the Studio items attached to the message, e.g. `narration`, `tree-doc`. */
   referenceKinds: readonly string[];
   slashCommand: string | null;
+  /** Defaults to `chat`. The prototype builder always works with tools. */
+  surface?: ChatRoutingSurface;
+}
+
+const SURFACE_WORDING: Record<
+  ChatRoutingSurface,
+  { context: string[]; reasoningCriteria: string[] }
+> = {
+  chat: {
+    context: [
+      'A person sent this message to the assistant inside a media studio application.',
+      'The studio holds their narrations, videos, images, music, sound effects, video analyses, storyboards and document trees.',
+    ],
+    reasoningCriteria: [
+      'Light: a greeting or thanks, a quick factual or definitional question, or one simple action such as finding, opening or playing a single item.',
+      'Ordinary: a normal request that takes some thought or a few steps, such as summarizing or explaining one item, drafting or rewriting a short passage, or creating one piece of media from a clear brief.',
+      'Complex: analysis or planning with several steps, comparing or combining several items, long or careful writing, critique and restructuring, or work where a subtle mistake would matter.',
+    ],
+  },
+  prototype: {
+    context: [
+      'A person sent this message to an assistant that builds and edits a small web app prototype by writing its code.',
+      'The assistant reads and changes files in the app and can use items from the person\'s media studio.',
+    ],
+    reasoningCriteria: [
+      'Light: a question about the app, or a tiny change such as editing text, a colour, spacing or a label.',
+      'Ordinary: one contained feature or fix in an existing app, or a simple single-screen app from a clear brief.',
+      'Complex: building an app with several features or screens, game or simulation logic, intricate state, a change across many files, or a bug whose cause is unclear.',
+    ],
+  },
+};
+
+/** Surfaces where every turn uses tools, so routing never goes below the tool floor. */
+function surfaceRequiresTools(surface: ChatRoutingSurface | undefined): boolean {
+  return surface === 'prototype';
 }
 
 export function buildRoutingRequest(input: ChatRoutingInput): DecisionsRequest {
   const text = input.text.trim().slice(0, ROUTING_MAX_MESSAGE_CHARS);
   const kinds = [...new Set(input.referenceKinds)];
+  const wording = SURFACE_WORDING[input.surface ?? 'chat'];
   return {
     model: ROUTING_DECISION_MODEL,
     input: [
-      'A person sent this message to the assistant inside a media studio application.',
-      'The studio holds their narrations, videos, images, music, sound effects, video analyses, storyboards and document trees.',
+      ...wording.context,
       '',
       `Message: ${text || '(no text)'}`,
       `Attached studio items: ${kinds.length > 0 ? kinds.join(', ') : 'none'}`,
@@ -153,11 +191,7 @@ export function buildRoutingRequest(input: ChatRoutingInput): DecisionsRequest {
         type: 'score',
         instructions:
           'Rate how much reasoning the assistant needs to respond to this message well.',
-        criteria: [
-          'Light: a greeting or thanks, a quick factual or definitional question, or one simple action such as finding, opening or playing a single item.',
-          'Ordinary: a normal request that takes some thought or a few steps, such as summarizing or explaining one item, drafting or rewriting a short passage, or creating one piece of media from a clear brief.',
-          'Complex: analysis or planning with several steps, comparing or combining several items, long or careful writing, critique and restructuring, or work where a subtle mistake would matter.',
-        ],
+        criteria: wording.reasoningCriteria,
       },
       [TOOLS_QUESTION]: {
         type: 'noul',
@@ -223,13 +257,14 @@ export type ChatModelChoice =
 /** Pure mapping from the router's answers to a model. */
 export function chooseModelFromAnswers(
   answers: ChatRoutingAnswers,
-  context: { slashCommand: string | null },
+  context: { slashCommand: string | null; toolsRequired?: boolean },
 ): ChatModelChoice {
   if (answers.reasoning.confidence < ROUTING_POLICY.minReasoningConfidence) {
     return { fallbackReason: 'low_confidence' };
   }
   const toolsNeeded =
     Boolean(context.slashCommand) ||
+    Boolean(context.toolsRequired) ||
     answers.needsTools.probability >= ROUTING_POLICY.toolsFromProbability;
   const rated = tierFromReasoningScore(answers.reasoning.score);
   const tier = toolsNeeded ? higherTier(rated, ROUTING_POLICY.toolFloor) : rated;
@@ -345,7 +380,10 @@ export async function routeChatModel(params: RouteChatModelParams): Promise<Chat
     if (answers === 'blocked') return fallback('blocked');
     if (answers === null) return fallback('error');
 
-    const choice = chooseModelFromAnswers(answers, { slashCommand: params.input.slashCommand });
+    const choice = chooseModelFromAnswers(answers, {
+      slashCommand: params.input.slashCommand,
+      toolsRequired: surfaceRequiresTools(params.input.surface),
+    });
     if ('fallbackReason' in choice) return fallback(choice.fallbackReason, answers);
 
     return {

@@ -66,6 +66,7 @@ for (const item of ROUTER_EVAL_SET) {
       text: item.text,
       referenceKinds: item.referenceKinds ?? [],
       slashCommand: item.slashCommand ?? null,
+      surface: item.surface ?? 'chat',
     },
     defaultModel: DEFAULT_CHAT_MODEL,
     timeoutMs: ROUTING_TIMEOUT_MS,
@@ -73,7 +74,7 @@ for (const item of ROUTER_EVAL_SET) {
   const expected = expectedTier(item);
   const got = tierOfModel(outcome.model);
   rows.push({
-    text: `${item.slashCommand ? `/${item.slashCommand} ` : ''}${item.text}`.trim(),
+    text: `${item.surface === 'prototype' ? '[prototype] ' : ''}${item.slashCommand ? `/${item.slashCommand} ` : ''}${item.text}`.trim(),
     label: item.reasoning,
     labelTools: item.tools,
     expected,
@@ -118,7 +119,7 @@ const pct = (n: number) => `${n}/${total} (${((100 * n) / total).toFixed(0)}%)`;
 const latencies = rows.map((row) => row.latencyMs).sort((a, b) => a - b);
 const answered = rows.filter((row) => row.toolsNeeded !== null);
 const toolsAgree = answered.filter(
-  (row) => row.toolsNeeded === (row.labelTools || row.text.startsWith('/')),
+  (row) => row.toolsNeeded === (row.labelTools || row.text.includes('/')),
 ).length;
 
 const summary = {

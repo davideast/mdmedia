@@ -109,6 +109,63 @@ describe('Routing request', () => {
   });
 });
 
+describe('Routing for the prototype builder', () => {
+  const chat = buildRoutingRequest({ text: 'Add a dark mode toggle', referenceKinds: [], slashCommand: null });
+  const prototype = buildRoutingRequest({
+    text: 'Add a dark mode toggle',
+    referenceKinds: [],
+    slashCommand: null,
+    surface: 'prototype',
+  });
+
+  it('describes the builder and rates the request against a code-building rubric', () => {
+    expect(prototype.input).toContain('builds and edits a small web app prototype');
+    expect(prototype.input).toContain('Message: Add a dark mode toggle');
+    const criteria = (prototype.questions.reasoning as { criteria: string[] }).criteria;
+    expect(criteria).toHaveLength(3);
+    expect(criteria[0]).toMatch(/^Light: /);
+    expect(criteria[1]).toMatch(/^Ordinary: /);
+    expect(criteria[2]).toMatch(/^Complex: /);
+    expect(criteria).not.toEqual((chat.questions.reasoning as { criteria: string[] }).criteria);
+  });
+
+  it('leaves the chat request as it was when no surface is given', () => {
+    expect(chat.input).toContain('inside a media studio application');
+    expect(chat).toEqual(
+      buildRoutingRequest({
+        text: 'Add a dark mode toggle',
+        referenceKinds: [],
+        slashCommand: null,
+        surface: 'chat',
+      }),
+    );
+  });
+
+  it('never routes a builder turn below the tool floor, and never to gemini-4-carbon', async () => {
+    for (const [score, expected] of [
+      [0.05, 'gemini-3.8-flash'],
+      [1.0, 'gemini-3.8-flash'],
+      [1.9, 'gemini-4-neon'],
+    ] as const) {
+      const outcome = await routeChatModel({
+        client: fixedClient(decisionsResponse(score, 0.02)),
+        input: { text: 'Change the title', referenceKinds: [], slashCommand: null, surface: 'prototype' },
+        defaultModel: 'gemini-3.8-flash',
+      });
+      expect(outcome.model).toBe(expected);
+      expect(outcome.routing.toolsNeeded).toBe(true);
+      expect(outcome.routing.fallbackReason).toBeNull();
+    }
+    // The same light, tool-free answer on the chat surface may use the light model.
+    const chatOutcome = await routeChatModel({
+      client: fixedClient(decisionsResponse(0.05, 0.02)),
+      input: { text: 'Change the title', referenceKinds: [], slashCommand: null },
+      defaultModel: 'gemini-3.8-flash',
+    });
+    expect(chatOutcome.model).toBe('gemini-3.5-flash-lite');
+  });
+});
+
 describe('Routing policy: answers to model', () => {
   it('maps the three tiers to flash-lite, 3.8-flash and neon', () => {
     expect(ROUTING_POLICY.models).toEqual({
