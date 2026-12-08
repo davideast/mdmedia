@@ -1077,9 +1077,39 @@ export interface StudioAiGenerateResult {
   model: StudioAiModel;
 }
 
+export interface StudioRpcParamProperty {
+  type?: 'string' | 'number' | 'integer' | 'boolean' | 'null' | 'array' | 'object';
+  description?: string;
+  enum?: readonly (string | number | boolean | null)[];
+}
+
+export interface StudioRpcParamsSchema {
+  type: 'object';
+  properties?: Record<string, StudioRpcParamProperty>;
+  required?: string[];
+  additionalProperties?: boolean;
+}
+
+export interface StudioRpcMethodMeta {
+  description: string;
+  params?: StudioRpcParamsSchema;
+}
+
+export type StudioRpcHandler<TParams = Record<string, unknown>, TResult = unknown> = (
+  params: TParams,
+) => TResult | Promise<TResult>;
+
 export interface StudioPreviewGlobal {
   ai?: {
     generate(options: StudioAiGenerateOptions): Promise<StudioAiGenerateResult>;
+  };
+  rpc?: {
+    register<TParams = Record<string, unknown>, TResult = unknown>(
+      name: string,
+      meta: StudioRpcMethodMeta,
+      handler: StudioRpcHandler<TParams, TResult>,
+    ): () => void;
+    unregister(name: string): boolean;
   };
 }
 
@@ -1099,6 +1129,26 @@ export function generateText(
     );
   }
   return ai.generate(options);
+}
+
+export function registerRpcMethod<TParams = Record<string, unknown>, TResult = unknown>(
+  name: string,
+  meta: StudioRpcMethodMeta,
+  handler: StudioRpcHandler<TParams, TResult>,
+): () => void {
+  const rpc = typeof window !== 'undefined' ? window.studio?.rpc : undefined;
+  if (!rpc || typeof rpc.register !== 'function') {
+    return () => {};
+  }
+  return rpc.register(name, meta, handler);
+}
+
+export function unregisterRpcMethod(name: string): boolean {
+  const rpc = typeof window !== 'undefined' ? window.studio?.rpc : undefined;
+  if (!rpc || typeof rpc.unregister !== 'function') {
+    return false;
+  }
+  return rpc.unregister(name);
 }
 `;
 

@@ -7,6 +7,8 @@ import {
   STUDIO_RPC_REQUEST_CHANNEL,
   STUDIO_RPC_RESPONSE_CHANNEL,
   StudioRpcBridgeError,
+  buildPrototypeBuilderSystemPrompt,
+  buildViteReactStarterFiles,
   createStudioRpcHostBridge,
   validateRpcParams,
   validateRpcResult,
@@ -466,5 +468,29 @@ describe('Studio prototype RPC bridge (window.studio.rpc & host bridge)', () => 
     bridge.dispose();
     await expect(disposedCall).rejects.toBeInstanceOf(StudioRpcBridgeError);
     await expect(bridge.call('ping')).rejects.toMatchObject({ code: 'rpc_bridge_disposed' });
+  });
+});
+
+describe('Prototype builder RPC knowledge & starter helper', () => {
+  it('documents window.studio.rpc registration, descriptions, params, cleanup, and rpc.list in both prompt modes', () => {
+    for (const artifactStream of [false, true]) {
+      const prompt = buildPrototypeBuilderSystemPrompt('Tip Splitter', { artifactStream });
+      expect(prompt).toContain('window.studio.rpc.register');
+      expect(prompt).toContain('window.studio.rpc.unregister');
+      expect(prompt).toContain('description');
+      expect(prompt).toContain('params');
+      expect(prompt).toContain('rpc.list');
+      expect(prompt).toContain('256 KB');
+      expect(prompt).toContain('64 KB');
+    }
+  });
+
+  it('includes typed RPC wrapper exports in the vite-react starter src/lib/studio.ts', () => {
+    const starter = buildViteReactStarterFiles('Tip Splitter');
+    const helper = starter['/workspace/src/lib/studio.ts'];
+    expect(helper).toBeDefined();
+    expect(helper).toContain('export function registerRpcMethod');
+    expect(helper).toContain('export function unregisterRpcMethod');
+    expect(helper).toContain('window.studio?.rpc');
   });
 });

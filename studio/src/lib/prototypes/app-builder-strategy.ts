@@ -249,9 +249,10 @@ export async function buildSandboxWorkspaceContextXml(
   if (includeKeyFiles) {
     lines.push(
       '<studio_runtime>',
-      'Injected global inside every preview iframe: window.studio.ai.generate({ prompt, system?, json?, model? }) -> Promise<{ text, model }>.',
-      'Models: gemini-4-hydrogen (default), gemini-3.5-flash-lite, gemini-4-neon. Combined prompt+system <= 16,000 chars, 30s timeout, 30 calls/min.',
-      'No API key is needed or allowed inside prototypes. On Vite workspaces src/lib/studio.ts re-exports typed generateText() as an optional convenience.',
+      'Injected globals inside every preview iframe:',
+      '- window.studio.ai.generate({ prompt, system?, json?, model? }) -> Promise<{ text, model }>. Models: gemini-4-hydrogen (default), gemini-3.5-flash-lite, gemini-4-neon. Combined prompt+system <= 16,000 chars, 30s timeout, 30 calls/min. No API key is needed or allowed.',
+      '- window.studio.rpc.register(name, { description, params? }, handler) & window.studio.rpc.unregister(name). Built-in rpc.list is reserved; register a method for each main action and state reader with plain JSON return values (params <= 64 KB, result <= 256 KB).',
+      'On Vite workspaces src/lib/studio.ts provides optional typed wrappers (`generateText`, `registerRpcMethod`, `unregisterRpcMethod`).',
       '</studio_runtime>',
     );
   }
