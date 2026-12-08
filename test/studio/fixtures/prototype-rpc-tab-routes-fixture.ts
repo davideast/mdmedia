@@ -423,15 +423,47 @@ assert.equal(
 );
 unsub();
 
+// Verify probed heartbeat saves manifest in Firestore & avoids wiping on un-probed heartbeats
+await sessionRoute.POST(
+  postReq(
+    `/api/v1/prototypes/${proto.id}/rpc/session`,
+    {
+      tabId: 'tab_a',
+      probed: true,
+      methods: [
+        { name: 'setBill', description: 'Set bill', params: { type: 'object', properties: {}, required: [] } },
+      ],
+    },
+    'Bearer owner',
+  ),
+  protoCtx,
+);
+await sessionRoute.POST(
+  postReq(
+    `/api/v1/prototypes/${proto.id}/rpc/session`,
+    { tabId: 'tab_b', methods: [], probed: false },
+    'Bearer owner',
+  ),
+  protoCtx,
+);
+const badProbed = await sessionRoute.POST(
+  postReq(
+    `/api/v1/prototypes/${proto.id}/rpc/session`,
+    { tabId: 'tab_b', methods: [], probed: 'yes' },
+    'Bearer owner',
+  ),
+  protoCtx,
+);
+assert.equal(badProbed.status, 400);
+
 // 6. Disconnect tab_a -> tab_b keeps prototype online; disconnect tab_b -> offline immediately
 await sessionRoute.POST(
   postReq(`/api/v1/prototypes/${proto.id}/rpc/session`, { tabId: 'tab_a', disconnect: true }, 'Bearer owner'),
   protoCtx,
 );
-assert.equal(
-  (await rpcRoute.GET(getReq(`/api/v1/prototypes/${proto.id}/rpc`, `Bearer ${fullKey.token}`), protoCtx)).status,
-  200,
-);
+const oneLeft = await rpcRoute.GET(getReq(`/api/v1/prototypes/${proto.id}/rpc`, `Bearer ${fullKey.token}`), protoCtx);
+assert.equal(oneLeft.status, 200);
+assert.equal(((await oneLeft.json()) as { online: boolean }).online, true);
 await sessionRoute.POST(
   postReq(`/api/v1/prototypes/${proto.id}/rpc/session`, { tabId: 'tab_b', disconnect: true }, 'Bearer owner'),
   protoCtx,
@@ -440,13 +472,26 @@ const nowOffline = await rpcRoute.GET(
   getReq(`/api/v1/prototypes/${proto.id}/rpc`, `Bearer ${fullKey.token}`),
   protoCtx,
 );
-assert.equal(nowOffline.status, 409);
+assert.equal(nowOffline.status, 200);
+const offlinePayload = (await nowOffline.json()) as {
+  online: boolean;
+  activeTabs: number;
+  methods: Array<{ name: string }>;
+};
+assert.equal(offlinePayload.online, false);
+assert.equal(offlinePayload.activeTabs, 0);
+assert.deepEqual(offlinePayload.methods.map((m) => m.name), ['setBill']);
 
-// 7. Also exercise FirestorePrototypeRpcStore's transactional claim race directly
+// 7. Also exercise FirestorePrototypeRpcStore's transactional claim race + manifest directly
 const fsStore = new FirestorePrototypeRpcStore();
 await fsStore.upsertSession('owner', proto.id, 'fs_tab_1', [
   { name: 'getTotals', description: 'Totals', params: { type: 'object', properties: {}, required: [] } },
-]);
+], { probed: true });
+const fsManifest = await fsStore.getMethodManifest('owner', proto.id);
+assert.deepEqual(fsManifest?.methods.map((m) => m.name), ['getTotals']);
+await fsStore.upsertSession('owner', proto.id, 'fs_tab_1', [], { probed: false });
+const fsManifestStill = await fsStore.getMethodManifest('owner', proto.id);
+assert.deepEqual(fsManifestStill?.methods.map((m) => m.name), ['getTotals']);
 const fsCall = await fsStore.createCall('owner', proto.id, 'getTotals', {}, 20_000);
 const [fsClaim1, fsClaim2] = await Promise.all([
   fsStore.claimCall('owner', proto.id, fsCall.id, 'fs_tab_1'),

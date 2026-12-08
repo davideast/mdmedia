@@ -192,13 +192,21 @@ assert.equal(
   404,
 );
 
-// 4. Prototype offline (no session heartbeat yet) -> 409 prototype_offline
+// 4. Prototype offline before first probe -> GET /rpc answers 200 with online: false and empty methods
 const offlineGet = await rpcRoute.GET(makeGet(`Bearer ${freshKey.token}`), ctx);
-assert.equal(offlineGet.status, 409);
-assert.equal(
-  ((await offlineGet.json()) as { error: { code: string } }).error.code,
-  'prototype_offline',
-);
+assert.equal(offlineGet.status, 200);
+const offlineGetJson = (await offlineGet.json()) as {
+  online: boolean;
+  activeTabs: number;
+  methods: unknown[];
+  methodsUpdatedAt: number | null;
+  queuedCalls: number;
+};
+assert.equal(offlineGetJson.online, false);
+assert.equal(offlineGetJson.activeTabs, 0);
+assert.deepEqual(offlineGetJson.methods, []);
+assert.equal(offlineGetJson.methodsUpdatedAt, null);
+assert.equal(offlineGetJson.queuedCalls, 0);
 
 const offlinePost = await rpcRoute.POST(
   makePost({ method: 'getTotals', params: {} }, `Bearer ${freshKey.token}`),
@@ -244,7 +252,14 @@ const methods = [
     params: { type: 'object' as const, properties: {}, required: [] },
   },
 ];
-await store.upsertSession('owner', proto.id, 'tab_1', methods);
+await store.upsertSession('owner', proto.id, 'tab_1', methods, { probed: true });
+const savedManifestTime = clock;
+// An un-probed empty heartbeat must not erase the saved method manifest
+clock += 1_000;
+await store.upsertSession('owner', proto.id, 'tab_1', [], { probed: false });
+// Refreshing back with identical methods should be a no-op write on the manifest
+await store.upsertSession('owner', proto.id, 'tab_1', methods, { probed: true });
+assert.equal(store.manifestWriteCount(proto.id), 1);
 
 // 5. GET rpc while online lists methods and cache-control header
 const liveGet = await rpcRoute.GET(makeGet(`Bearer ${freshKey.token}`), ctx);
@@ -410,14 +425,22 @@ assert.equal(timeoutRes.status, 504);
 assert.equal(((await timeoutRes.json()) as { error: { code: string } }).error.code, 'rpc_timeout');
 assert.equal(store.callCount(proto.id), 0, 'Timed out call doc must be deleted');
 
-// Advance clock > 30s -> session expires -> 409 prototype_offline
+// Advance clock > 30s -> session expires -> GET /rpc stays 200 with online: false & saved methods
 clock += 30_001;
 const staleGet = await rpcRoute.GET(makeGet(`Bearer ${freshKey.token}`), ctx);
-assert.equal(staleGet.status, 409);
-assert.equal(
-  ((await staleGet.json()) as { error: { code: string } }).error.code,
-  'prototype_offline',
-);
+assert.equal(staleGet.status, 200);
+const staleBody = (await staleGet.json()) as {
+  online: boolean;
+  activeTabs: number;
+  methods: Array<{ name: string }>;
+  methodsUpdatedAt: number | null;
+  queuedCalls: number;
+};
+assert.equal(staleBody.online, false);
+assert.equal(staleBody.activeTabs, 0);
+assert.equal(staleBody.methods.length, methods.length);
+assert.equal(staleBody.methodsUpdatedAt, savedManifestTime);
+assert.equal(staleBody.queuedCalls, 0);
 
 unsub();
 setPrototypeRpcCallTimeoutMsForTests(null);

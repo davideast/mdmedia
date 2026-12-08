@@ -76,6 +76,14 @@ export interface PrototypeRpcSessionRecord {
   expiresAt: number;
 }
 
+/** Last known probed method list persisted across sessions at `rpcManifest/current`. */
+export interface PrototypeRpcManifestRecord {
+  prototypeId: string;
+  ownerUid: string;
+  methods: PrototypeRpcMethodDescriptor[];
+  updatedAt: number;
+}
+
 export interface PrototypeRpcCallRecord {
   id: string;
   prototypeId: string;

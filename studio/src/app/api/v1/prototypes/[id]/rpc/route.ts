@@ -64,22 +64,29 @@ export const GET = (request: Request, context: Context) =>
 
     const store = getPrototypeRpcStore();
     try {
-      const session = await store.getActiveSession(caller.uid, prototypeId);
-      if (!session) {
-        return apiError(
-          409,
-          'prototype_offline',
-          'This prototype is offline. Open it in a Studio browser tab to accept RPC calls.',
-          noStore,
-        );
-      }
+      const [session, manifest, queuedCalls] = await Promise.all([
+        store.getActiveSession(caller.uid, prototypeId),
+        store.getMethodManifest(caller.uid, prototypeId),
+        store.countQueuedCalls(caller.uid, prototypeId),
+      ]);
+      const online = session !== null;
+      const methods =
+        session && session.methods.length > 0
+          ? session.methods
+          : manifest
+            ? manifest.methods
+            : session?.methods ?? [];
+      const methodsUpdatedAt = manifest ? manifest.updatedAt : session ? session.updatedAt : null;
       return Response.json(
         {
-          prototypeId: session.prototypeId,
-          methods: session.methods,
+          prototypeId,
+          online,
+          activeTabs: session?.activeTabs ?? 0,
+          methods,
           builtinMethods: [PROTOTYPE_RPC_BUILTIN_LIST],
-          activeTabs: session.activeTabs,
-          updatedAt: session.updatedAt,
+          methodsUpdatedAt,
+          updatedAt: session?.updatedAt ?? manifest?.updatedAt ?? null,
+          queuedCalls,
         },
         { status: 200, headers: noStore },
       );

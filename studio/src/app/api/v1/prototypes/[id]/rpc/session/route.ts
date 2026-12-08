@@ -11,7 +11,7 @@ export const runtime = 'nodejs';
 
 type Context = { params: Promise<{ id: string }> };
 
-const SESSION_ALLOWED_KEYS = new Set(['tabId', 'methods', 'disconnect']);
+const SESSION_ALLOWED_KEYS = new Set(['tabId', 'methods', 'disconnect', 'probed']);
 
 function decodePrototypeId(raw: string): string {
   try {
@@ -60,8 +60,13 @@ export const POST = (request: Request, context: Context) =>
           { status: 200, headers: noStore },
         );
       }
+      if (body.probed !== undefined && typeof body.probed !== 'boolean') {
+        return apiError(400, 'invalid_rpc_session', '`probed` must be true or false.', noStore);
+      }
       const methods = normalizeRpcMethodList(body.methods ?? []);
-      const saved = await store.upsertSession(caller!.uid, prototypeId, tabId, methods);
+      const saved = await store.upsertSession(caller!.uid, prototypeId, tabId, methods, {
+        probed: body.probed === true,
+      });
       return Response.json(
         {
           prototypeId: saved.prototypeId,

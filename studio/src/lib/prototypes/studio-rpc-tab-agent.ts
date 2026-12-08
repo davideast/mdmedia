@@ -107,6 +107,7 @@ export function createPrototypeRpcTabAgent(
   let disposed = false;
   let disconnectedSent = false;
   let inFlightCalls = 0;
+  let emptyProbeStreak = 0;
   let pendingHeartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   const activeAbortController = new AbortController();
@@ -124,7 +125,10 @@ export function createPrototypeRpcTabAgent(
     }
   };
 
-  const postSession = async (methods: readonly PrototypeRpcMethodDescriptor[]): Promise<boolean> => {
+  const postSession = async (
+    methods: readonly PrototypeRpcMethodDescriptor[],
+    probed: boolean,
+  ): Promise<boolean> => {
     if (disposed) return false;
     const token = await resolveToken();
     if (!token || disposed) return false;
@@ -135,7 +139,7 @@ export function createPrototypeRpcTabAgent(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ tabId, methods }),
+        body: JSON.stringify({ tabId, methods, probed }),
         signal: activeAbortController.signal,
       });
       if (res.ok) {
@@ -149,18 +153,29 @@ export function createPrototypeRpcTabAgent(
 
   const sendHeartbeat = async (): Promise<boolean> => {
     if (disposed) return false;
+    let probed = false;
     try {
       const liveMethods = await options.bridge.listMethods({
         timeoutMs: listProbeTimeoutMs,
         signal: activeAbortController.signal,
       });
       latestMethods = liveMethods;
+      if (liveMethods.length > 0) {
+        emptyProbeStreak = 0;
+        probed = true;
+      } else {
+        // Avoid wiping a saved manifest on the very first boot heartbeat before
+        // the prototype's React effect registers its methods.
+        emptyProbeStreak += 1;
+        probed = emptyProbeStreak >= 2;
+      }
     } catch {
       // Keep last known methods if preview iframe hasn't finished booting yet.
       latestMethods = options.bridge.getLastKnownMethods();
+      probed = false;
     }
     if (disposed) return false;
-    return postSession(latestMethods);
+    return postSession(latestMethods, probed);
   };
 
   const handlePendingCall = async (doc: ObservedRpcCallDoc): Promise<void> => {
@@ -299,13 +314,14 @@ export function createPrototypeRpcTabAgent(
     notifyMethodsChanged(methods) {
       if (disposed) return;
       latestMethods = [...methods];
+      emptyProbeStreak = methods.length === 0 ? 2 : 0;
       if (pendingHeartbeatTimer !== null) {
         clearTimeout(pendingHeartbeatTimer);
       }
       pendingHeartbeatTimer = setTimeout(() => {
         pendingHeartbeatTimer = null;
         if (disposed) return;
-        void postSession(latestMethods);
+        void postSession(latestMethods, true);
       }, methodChangeDebounceMs);
     },
     sendHeartbeat,

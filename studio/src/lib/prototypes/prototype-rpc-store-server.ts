@@ -24,6 +24,7 @@ import {
   PROTOTYPE_RPC_CALL_TIMEOUT_MS,
   PROTOTYPE_RPC_SESSION_TTL_MS,
   type PrototypeRpcCallRecord,
+  type PrototypeRpcManifestRecord,
   type PrototypeRpcMethodDescriptor,
   type PrototypeRpcSessionRecord,
   validateRpcResult,
@@ -61,6 +62,16 @@ export type PrototypeRpcResultInput =
   | { ok: true; tabId: string; result: unknown }
   | { ok: false; tabId: string; errorCode: string; errorMessage: string };
 
+export interface UpsertRpcSessionOptions {
+  /**
+   * Set `true` only when the heartbeat carries a live method list obtained from
+   * a successful `rpc.list` probe or a `register()`/`unregister()` event inside
+   * the preview iframe. Un-probed heartbeats refresh presence without wiping the
+   * saved manifest.
+   */
+  probed?: boolean;
+}
+
 export interface PrototypeRpcStorePort {
   /** Refreshes a tab's live RPC heartbeat and advertised method descriptors. */
   upsertSession(
@@ -68,7 +79,17 @@ export interface PrototypeRpcStorePort {
     prototypeId: string,
     tabId: string,
     methods: PrototypeRpcMethodDescriptor[],
+    options?: UpsertRpcSessionOptions,
   ): Promise<PrototypeRpcSessionRecord>;
+
+  /** Returns the persisted last-known probed method manifest, or `null` if never probed. */
+  getMethodManifest(
+    uid: string,
+    prototypeId: string,
+  ): Promise<PrototypeRpcManifestRecord | null>;
+
+  /** Counts unfinished (`pending` / non-expired or `claimed`) calls waiting on a prototype. */
+  countQueuedCalls(uid: string, prototypeId: string): Promise<number>;
 
   /** Removes a tab's session immediately when the page unmounts or closes. */
   removeSession(uid: string, prototypeId: string, tabId: string): Promise<void>;
@@ -139,6 +160,13 @@ function cloneRecord<T>(value: T): T {
   return structuredClone(value);
 }
 
+function methodListsEqual(
+  a: readonly PrototypeRpcMethodDescriptor[],
+  b: readonly PrototypeRpcMethodDescriptor[],
+): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /**
  * Normalizes tabId strings presented by prototype tabs.
  */
@@ -207,6 +235,8 @@ export interface InMemoryPrototypeRpcStoreOptions {
 
 export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
   private readonly sessions = new Map<string, Map<string, PrototypeRpcSessionRecord>>();
+  private readonly manifests = new Map<string, PrototypeRpcManifestRecord>();
+  private readonly manifestWrites = new Map<string, number>();
   private readonly calls = new Map<string, Map<string, PrototypeRpcCallRecord>>();
   private readonly waiters = new Map<string, Set<(call: PrototypeRpcCallRecord) => void>>();
   private readonly protoListeners = new Map<string, Set<(call: PrototypeRpcCallRecord) => void>>();
@@ -267,6 +297,7 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
     prototypeId: string,
     tabId: string,
     methods: PrototypeRpcMethodDescriptor[],
+    options?: UpsertRpcSessionOptions,
   ): Promise<PrototypeRpcSessionRecord> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const tid = parseRpcTabId(tabId);
@@ -276,16 +307,57 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
       if (entry.expiresAt <= at) bucket.delete(key);
     }
     this.pruneExpiredCalls(pid, at);
+    const clonedMethods = cloneRecord(methods);
     const record: PrototypeRpcSessionRecord = {
       prototypeId: pid,
       ownerUid: uid,
       tabId: tid,
-      methods: cloneRecord(methods),
+      methods: clonedMethods,
       updatedAt: at,
       expiresAt: at + this.sessionTtlMs,
     };
     bucket.set(tid, record);
+    if (options?.probed === true) {
+      const existing = this.manifests.get(pid);
+      if (
+        !existing ||
+        existing.ownerUid !== uid ||
+        !methodListsEqual(existing.methods, clonedMethods)
+      ) {
+        this.manifests.set(pid, {
+          prototypeId: pid,
+          ownerUid: uid,
+          methods: cloneRecord(clonedMethods),
+          updatedAt: at,
+        });
+        this.manifestWrites.set(pid, (this.manifestWrites.get(pid) ?? 0) + 1);
+      }
+    }
     return cloneRecord(record);
+  }
+
+  async getMethodManifest(
+    uid: string,
+    prototypeId: string,
+  ): Promise<PrototypeRpcManifestRecord | null> {
+    const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    const existing = this.manifests.get(pid);
+    if (!existing || existing.ownerUid !== uid) return null;
+    return cloneRecord(existing);
+  }
+
+  async countQueuedCalls(uid: string, prototypeId: string): Promise<number> {
+    const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    const bucket = this.calls.get(pid);
+    if (!bucket) return 0;
+    const at = this.now();
+    let count = 0;
+    for (const call of bucket.values()) {
+      if (call.ownerUid !== uid) continue;
+      if (call.status === 'pending' && call.expiresAt > at) count += 1;
+      else if (call.status === 'claimed') count += 1;
+    }
+    return count;
   }
 
   async removeSession(uid: string, prototypeId: string, tabId: string): Promise<void> {
@@ -568,6 +640,10 @@ export class InMemoryPrototypeRpcStore implements PrototypeRpcStorePort {
   sessionCount(prototypeId: string): number {
     return this.sessions.get(prototypeId)?.size ?? 0;
   }
+
+  manifestWriteCount(prototypeId: string): number {
+    return this.manifestWrites.get(prototypeId) ?? 0;
+  }
 }
 
 export function createInMemoryPrototypeRpcStore(
@@ -586,6 +662,10 @@ function sessionsCol(prototypeId: string) {
 
 function callsCol(prototypeId: string) {
   return adminDb().collection(`prototypes/${prototypeId}/rpcCalls`);
+}
+
+function manifestDoc(prototypeId: string) {
+  return adminDb().collection(`prototypes/${prototypeId}/rpcManifest`).doc('current');
 }
 
 export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
@@ -618,21 +698,76 @@ export class FirestorePrototypeRpcStore implements PrototypeRpcStorePort {
     prototypeId: string,
     tabId: string,
     methods: PrototypeRpcMethodDescriptor[],
+    options?: UpsertRpcSessionOptions,
   ): Promise<PrototypeRpcSessionRecord> {
     const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
     const tid = parseRpcTabId(tabId);
     const at = this.now();
+    const clonedMethods = cloneRecord(methods);
     const record: PrototypeRpcSessionRecord = {
       prototypeId: pid,
       ownerUid: uid,
       tabId: tid,
-      methods: cloneRecord(methods),
+      methods: clonedMethods,
       updatedAt: at,
       expiresAt: at + this.sessionTtlMs,
     };
     await sessionsCol(pid).doc(tid).set(record);
+    if (options?.probed === true) {
+      const mRef = manifestDoc(pid);
+      const mSnap = await mRef.get();
+      const existing = mSnap.data() as Partial<PrototypeRpcManifestRecord> | undefined;
+      const existingMethods = Array.isArray(existing?.methods) ? existing.methods : null;
+      const unchanged =
+        mSnap.exists &&
+        existing?.ownerUid === uid &&
+        existingMethods !== null &&
+        methodListsEqual(existingMethods, clonedMethods);
+      if (!unchanged) {
+        const nextManifest: PrototypeRpcManifestRecord = {
+          prototypeId: pid,
+          ownerUid: uid,
+          methods: cloneRecord(clonedMethods),
+          updatedAt: at,
+        };
+        await mRef.set(nextManifest);
+      }
+    }
     this.pruneExpiredCalls(pid, at);
     return record;
+  }
+
+  async getMethodManifest(
+    uid: string,
+    prototypeId: string,
+  ): Promise<PrototypeRpcManifestRecord | null> {
+    const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    const snap = await manifestDoc(pid).get();
+    const data = snap.data() as Partial<PrototypeRpcManifestRecord> | undefined;
+    if (!snap.exists || !data || data.ownerUid !== uid) return null;
+    return {
+      prototypeId: pid,
+      ownerUid: uid,
+      methods: Array.isArray(data.methods) ? cloneRecord(data.methods) : [],
+      updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : 0,
+    };
+  }
+
+  async countQueuedCalls(uid: string, prototypeId: string): Promise<number> {
+    const pid = assertValidId(prototypeId, 'prototypeId', 'prototype_not_found');
+    const at = this.now();
+    const snap = await callsCol(pid).where('ownerUid', '==', uid).get();
+    let count = 0;
+    for (const doc of snap.docs) {
+      const data = doc.data() as Partial<PrototypeRpcCallRecord> | undefined;
+      if (!data || data.ownerUid !== uid) continue;
+      if (data.status === 'pending' && typeof data.expiresAt === 'number' && data.expiresAt > at) {
+        count += 1;
+      } else if (data.status === 'claimed') {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   async removeSession(uid: string, prototypeId: string, tabId: string): Promise<void> {
@@ -948,6 +1083,7 @@ export async function cleanupPrototypeRpcSubcollections(prototypeId: string): Pr
     await Promise.all([
       ...sessionSnap.docs.map((doc) => doc.ref.delete().catch(() => {})),
       ...callSnap.docs.map((doc) => doc.ref.delete().catch(() => {})),
+      manifestDoc(prototypeId).delete().catch(() => {}),
     ]);
   } catch {
     // Best-effort cleanup on prototype deletion

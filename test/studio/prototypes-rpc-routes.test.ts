@@ -102,6 +102,18 @@ describe('Prototype RPC scope, storage port, and caller routes', () => {
 
     await store.deleteCall('alice', 'pt_1', call.id);
     expect(store.callCount('pt_1')).toBe(0);
+
+    // Persisted method manifest updates only when probed and changed
+    expect(await store.getMethodManifest('alice', 'pt_1')).toBeNull();
+    await store.upsertSession('alice', 'pt_1', 'tab_a', methodList, { probed: true });
+    expect(store.manifestWriteCount('pt_1')).toBe(1);
+    await store.upsertSession('alice', 'pt_1', 'tab_a', methodList, { probed: true });
+    expect(store.manifestWriteCount('pt_1')).toBe(1);
+    await store.upsertSession('alice', 'pt_1', 'tab_a', [], { probed: false });
+    expect((await store.getMethodManifest('alice', 'pt_1'))?.methods).toHaveLength(1);
+    await store.upsertSession('alice', 'pt_1', 'tab_a', [], { probed: true });
+    expect(store.manifestWriteCount('pt_1')).toBe(2);
+    expect((await store.getMethodManifest('alice', 'pt_1'))?.methods).toEqual([]);
   });
 
   it('enforces prototypes:call scope, ownership, schema validation, size limits, offline/timeout/error mapping on GET & POST /api/v1/prototypes/[id]/rpc', () => {
