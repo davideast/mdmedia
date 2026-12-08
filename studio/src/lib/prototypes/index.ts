@@ -13,4 +13,5 @@ export * from './artifact-stream-parser';
 export * from './app-builder-strategy';
 export * from './prototype-agent';
 export * from './studio-model-client';
+export * from './inference';
 export { isEffortSupportedForModel, normalizeEffortForModel } from '../chat/types';
