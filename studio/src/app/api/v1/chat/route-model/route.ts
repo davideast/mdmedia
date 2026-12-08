@@ -1,8 +1,11 @@
 import { apiError, authorize, readJsonObject } from '../../../../../lib/api-auth';
 import { resolveChatDecisionsClient } from '../../../../../lib/chat/chat-agent-server';
-import { routeChatModel, type ChatRoutingSurface } from '../../../../../lib/chat/model-router';
+import {
+  routeChatModel,
+  routingFallbackModel,
+  type ChatRoutingSurface,
+} from '../../../../../lib/chat/model-router';
 import { getSlashCommand } from '../../../../../lib/chat/slash-commands';
-import { configuredChatModel } from '../../../../../lib/chat/interactions-stream';
 import { CHAT_REFERENCE_KINDS } from '../../../../../lib/chat/types';
 
 export const runtime = 'nodejs';
@@ -70,7 +73,7 @@ export async function POST(request: Request): Promise<Response> {
   const outcome = await routeChatModel({
     client: resolveChatDecisionsClient(),
     input: { text, referenceKinds, slashCommand, surface },
-    defaultModel: configuredChatModel(),
+    defaultModel: routingFallbackModel(process.env.STUDIO_CHAT_MODEL),
     signal: request.signal,
   });
   return Response.json(outcome, { headers: { 'Cache-Control': 'no-store' } });

@@ -32,7 +32,7 @@ import {
   type InteractionInput,
   type InteractionToolChoice,
 } from './interactions-stream';
-import { routeChatModel, type ChatDecisionsClient } from './model-router';
+import { routeChatModel, routingFallbackModel, type ChatDecisionsClient } from './model-router';
 import { recommendedToolForReferenceKind } from './references';
 import { extractLeadingSlashCommand, getSlashCommand } from './slash-commands';
 import {
@@ -555,7 +555,7 @@ export async function runChatTurn(params: RunChatTurnParams): Promise<RunChatTur
         referenceKinds: (params.references ?? []).map((reference) => reference.kind),
         slashCommand: effectiveSlashCommand,
       },
-      defaultModel: model,
+      defaultModel: routingFallbackModel(process.env.STUDIO_CHAT_MODEL),
       signal,
     });
     model = outcome.model;

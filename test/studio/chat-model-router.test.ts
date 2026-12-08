@@ -9,6 +9,7 @@ import {
   createFetchDecisionsClient,
   readRoutingAnswers,
   routeChatModel,
+  routingFallbackModel,
   tierFromReasoningScore,
   type ChatDecisionsClient,
   type DecisionsRequest,
@@ -143,8 +144,8 @@ describe('Routing for the prototype builder', () => {
 
   it('never routes a builder turn below the tool floor, and never to gemini-4-carbon', async () => {
     for (const [score, expected] of [
-      [0.05, 'gemini-3.8-flash'],
-      [1.0, 'gemini-3.8-flash'],
+      [0.05, 'gemini-4-hydrogen'],
+      [1.0, 'gemini-4-hydrogen'],
       [1.9, 'gemini-4-neon'],
     ] as const) {
       const outcome = await routeChatModel({
@@ -167,10 +168,10 @@ describe('Routing for the prototype builder', () => {
 });
 
 describe('Routing policy: answers to model', () => {
-  it('maps the three tiers to flash-lite, 3.8-flash and neon', () => {
+  it('maps the three tiers to flash-lite, hydrogen and neon', () => {
     expect(ROUTING_POLICY.models).toEqual({
       light: 'gemini-3.5-flash-lite',
-      ordinary: 'gemini-3.8-flash',
+      ordinary: 'gemini-4-hydrogen',
       complex: 'gemini-4-neon',
     });
   });
@@ -193,7 +194,7 @@ describe('Routing policy: answers to model', () => {
       toolsNeeded: false,
     });
     expect(chooseModelFromAnswers(answers(1.0, 0.05), none)).toEqual({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-hydrogen',
       tier: 'ordinary',
       toolsNeeded: false,
     });
@@ -204,16 +205,16 @@ describe('Routing policy: answers to model', () => {
     });
   });
 
-  it('never goes below gemini-3.8-flash when tools are needed', () => {
+  it('never goes below gemini-4-hydrogen when tools are needed', () => {
     const none = { slashCommand: null };
     expect(chooseModelFromAnswers(answers(0.1, 0.95), none)).toEqual({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-hydrogen',
       tier: 'ordinary',
       toolsNeeded: true,
     });
     expect(
       chooseModelFromAnswers(answers(0.1, ROUTING_POLICY.toolsFromProbability), none),
-    ).toMatchObject({ model: 'gemini-3.8-flash', toolsNeeded: true });
+    ).toMatchObject({ model: 'gemini-4-hydrogen', toolsNeeded: true });
     expect(
       chooseModelFromAnswers(answers(0.1, ROUTING_POLICY.toolsFromProbability - 0.01), none),
     ).toMatchObject({ model: 'gemini-3.5-flash-lite', toolsNeeded: false });
@@ -223,9 +224,9 @@ describe('Routing policy: answers to model', () => {
     });
   });
 
-  it('never goes below gemini-3.8-flash when a slash command is present', () => {
+  it('never goes below gemini-4-hydrogen when a slash command is present', () => {
     expect(chooseModelFromAnswers(answers(0.1, 0.02), { slashCommand: 'find' })).toEqual({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-hydrogen',
       tier: 'ordinary',
       toolsNeeded: true,
     });
@@ -238,7 +239,7 @@ describe('Routing policy: answers to model', () => {
     });
     const justSure = answers(1.0, 0.1, ROUTING_POLICY.minReasoningConfidence);
     expect(chooseModelFromAnswers(justSure, { slashCommand: null })).toMatchObject({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-hydrogen',
     });
   });
 
@@ -254,6 +255,22 @@ describe('Routing policy: answers to model', () => {
         }
       }
     }
+  });
+});
+
+describe('Models Auto never uses', () => {
+  it('keeps gemini-4-carbon and gemini-3.8-flash out of the routing table', () => {
+    const routed = Object.values(ROUTING_POLICY.models) as string[];
+    expect(routed).not.toContain('gemini-4-carbon');
+    expect(routed).not.toContain('gemini-3.8-flash');
+    expect(routed).toEqual(['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-4-neon']);
+  });
+
+  it('falls back to the ordinary tier model unless the operator configured one', () => {
+    expect(routingFallbackModel(undefined)).toBe('gemini-4-hydrogen');
+    expect(routingFallbackModel('')).toBe('gemini-4-hydrogen');
+    expect(routingFallbackModel('   ')).toBe('gemini-4-hydrogen');
+    expect(routingFallbackModel(' gemini-4-neon ')).toBe('gemini-4-neon');
   });
 });
 

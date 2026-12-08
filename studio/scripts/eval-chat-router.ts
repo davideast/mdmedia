@@ -13,8 +13,8 @@ import {
   ROUTING_TIMEOUT_MS,
   createFetchDecisionsClient,
   routeChatModel,
+  routingFallbackModel,
 } from '../src/lib/chat/model-router';
-import { DEFAULT_CHAT_MODEL } from '../src/lib/chat/types';
 import { ROUTER_EVAL_SET, type EvalTier, type RouterEvalCase } from './chat-router-eval-set';
 
 const TIERS: readonly EvalTier[] = ['light', 'ordinary', 'complex'];
@@ -68,7 +68,7 @@ for (const item of ROUTER_EVAL_SET) {
       slashCommand: item.slashCommand ?? null,
       surface: item.surface ?? 'chat',
     },
-    defaultModel: DEFAULT_CHAT_MODEL,
+    defaultModel: routingFallbackModel(process.env.STUDIO_CHAT_MODEL),
     timeoutMs: ROUTING_TIMEOUT_MS,
   });
   const expected = expectedTier(item);

@@ -90,7 +90,7 @@ rating = 0;
     slashCommand: 'image',
   });
   const outcome = await response.json();
-  assert.equal(outcome.model, 'gemini-3.8-flash');
+  assert.equal(outcome.model, 'gemini-4-hydrogen');
   assert.equal(outcome.routing.toolsNeeded, true);
   assert.match(requests[0]!.input, /builds and edits a small web app prototype/);
   assert.match(requests[0]!.input, /Attached studio items: video/);
@@ -111,7 +111,7 @@ fail = true;
   const response = await post({ surface: 'prototype', text: 'Build a kanban board' });
   assert.equal(response.status, 200);
   const outcome = await response.json();
-  assert.equal(outcome.model, 'gemini-3.8-flash');
+  assert.equal(outcome.model, 'gemini-4-hydrogen');
   assert.equal(outcome.routing.fallbackReason, 'error');
 }
 

@@ -32,6 +32,7 @@ import { ChatReferenceChip } from '@/components/chat/chat-reference-chip';
 import { ChatReferencePopover } from '@/components/chat/chat-reference-popover';
 import { ChatSlashPopover } from '@/components/chat/chat-slash-popover';
 import { AutoModelNote } from '@/components/chat/chat-routing-note';
+import { stripEmptyCodeFences } from '@/lib/prototypes/artifact-stream-parser';
 import { ChatUserMessage } from '@/components/chat/chat-user-message';
 import { ChatThoughtDisclosure } from '@/components/chat/chat-thought-disclosure';
 import { useOptionalChat } from '@/components/chat/chat-provider';
@@ -463,6 +464,7 @@ function ActiveRunBody({
         : null
     : null;
 
+  const liveAssistantText = stripEmptyCodeFences(run.assistantText);
   const liveParts = run.resultParts
     ? visibleStreamingResultParts(run.resultParts, run.assistantText)
     : [];
@@ -490,8 +492,8 @@ function ActiveRunBody({
         onInspectFile={onInspectFile}
       />
 
-      {run.assistantText ? (
-        <ChatMarkdown markdown={run.assistantText} onOpenRoute={onOpenRoute} />
+      {liveAssistantText ? (
+        <ChatMarkdown markdown={liveAssistantText} onOpenRoute={onOpenRoute} />
       ) : interimStatusLabel ? (
         <div role="status" className="flex items-center gap-2 text-xs text-ink-muted">
           <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-foreground/70" />
@@ -796,6 +798,8 @@ export function PrototypePromptThread({
                   ? orderChatResultParts(turn.resultParts)
                   : [];
 
+              const assistantText = stripEmptyCodeFences(turn.assistantText);
+
               return (
                 <article key={turn.id} className="flex min-w-0 flex-col gap-2.5">
                   <ChatUserMessage
@@ -853,15 +857,15 @@ export function PrototypePromptThread({
                         onInspectFile={onInspectFile}
                       />
 
-                      {turn.assistantText ? (
+                      {assistantText ? (
                         <ChatAssistantMessageTextBlock
                           messageId={turn.id}
-                          text={turn.assistantText}
+                          text={assistantText}
                           isCopied={copiedTurnId === turn.id}
                           isNarrating={messageNarration.isMessagePlaying(turn.id)}
                           narration={messageNarration.getNarrationForMessage(
                             turn.id,
-                            turn.assistantText,
+                            assistantText,
                           )}
                           onCopy={handleCopyMessage}
                           onToggleNarrate={messageNarration.toggleMessage}

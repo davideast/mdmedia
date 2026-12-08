@@ -215,8 +215,8 @@ export function buildRoutingRequest(input: ChatRoutingInput): DecisionsRequest {
 const TIER_ORDER: readonly ChatRoutingTier[] = ['light', 'ordinary', 'complex'];
 
 /**
- * The whole routing policy. `gemini-4-carbon` is deliberately absent: Auto never
- * selects it.
+ * The whole routing policy. `gemini-4-carbon` and `gemini-3.8-flash` are
+ * deliberately absent: Auto never selects them.
  */
 export const ROUTING_POLICY: {
   readonly models: Readonly<Record<ChatRoutingTier, ChatModelName>>;
@@ -231,7 +231,7 @@ export const ROUTING_POLICY: {
 } = {
   models: {
     light: 'gemini-3.5-flash-lite',
-    ordinary: 'gemini-3.8-flash',
+    ordinary: 'gemini-4-hydrogen',
     complex: 'gemini-4-neon',
   },
   minScore: { ordinary: 0.5, complex: 1.35 },
@@ -239,6 +239,14 @@ export const ROUTING_POLICY: {
   toolsFromProbability: 0.4,
   minReasoningConfidence: 0.4,
 };
+
+/**
+ * The model Auto uses when routing cannot answer: the operator's configured
+ * model if there is one, otherwise the ordinary tier's model.
+ */
+export function routingFallbackModel(configuredModel: string | null | undefined): string {
+  return configuredModel?.trim() || ROUTING_POLICY.models.ordinary;
+}
 
 export function tierFromReasoningScore(score: number): ChatRoutingTier {
   if (score >= ROUTING_POLICY.minScore.complex) return 'complex';

@@ -216,8 +216,8 @@ describe('Studio Chat turns with the Auto model selection', () => {
     expect(routedInput).toContain('Slash command: /find');
     expect(routedInput).not.toContain('APRICOT');
     expect(routedInput).not.toContain('Harbor Notes');
-    // A light rating with a slash command still gets at least gemini-3.8-flash.
-    expect(model.requests[0]!.model).toBe('gemini-3.8-flash');
+    // A light rating with a slash command still gets at least gemini-4-hydrogen.
+    expect(model.requests[0]!.model).toBe('gemini-4-hydrogen');
     // The stored interaction id is still sent, exactly as with a hand-picked model.
     expect(model.requests[0]!.previous_interaction_id).toBe('int_prev');
   });
@@ -307,8 +307,8 @@ describe('Studio Chat turns with the Auto model selection', () => {
 
     expect(turn.events.some((event) => event.type === 'turn.error')).toBe(false);
     expect(turn.events.at(-1)?.type).toBe('turn.done');
-    expect(model.requests[0]!.model).toBe('gemini-3.8-flash');
-    expect(turn.assistantMessage?.model).toBe('gemini-3.8-flash');
+    expect(model.requests[0]!.model).toBe('gemini-4-hydrogen');
+    expect(turn.assistantMessage?.model).toBe('gemini-4-hydrogen');
     expect(turn.assistantMessage?.routing).toMatchObject({
       mode: 'auto',
       tier: null,
@@ -353,7 +353,7 @@ describe('Studio Chat turns with the Auto model selection', () => {
 
     expect(elapsed).toBeGreaterThanOrEqual(700);
     expect(elapsed).toBeLessThan(2_000);
-    expect(model.requests[0]!.model).toBe('gemini-3.8-flash');
+    expect(model.requests[0]!.model).toBe('gemini-4-hydrogen');
     expect(turn.assistantMessage?.routing?.fallbackReason).toBe('timeout');
     expect(turn.events.at(-1)?.type).toBe('turn.done');
   });
