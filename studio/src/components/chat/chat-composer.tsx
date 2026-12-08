@@ -9,7 +9,6 @@ import {
   type JSX,
 } from "react";
 import { ArrowUp, Check, ChevronDown, Square, X } from "lucide-react";
-import { useOptionalWorkspace } from "@/components/shell/workspace-provider";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -17,11 +16,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useActiveChatViewContext } from "@/lib/chat-context-bridge";
-import {
-  extractActiveHashTrigger,
-  formatChatEntityUri,
-  referenceKindLabel,
-} from "@/lib/chat/references";
 import {
   extractLeadingSlashCommand,
   filterSlashCommands,
@@ -32,137 +26,17 @@ import {
   CHAT_EFFORT_OPTIONS,
   CHAT_MODEL_OPTIONS,
   formatChatSelectorLabel,
-  type ChatEntityReference,
-  type ChatReferenceKind,
   type SlashCommandId,
 } from "@/lib/chat/types";
-import { STUDIO_MUTATION_EVENT, studioJson } from "@/lib/media-client";
-import type { WorkspaceSnapshot } from "@/lib/workspace";
 import { ChatAmbientPill } from "./chat-ambient-pill";
 import { useChat } from "./chat-provider";
 import { ChatReferenceChip } from "./chat-reference-chip";
 import { ChatReferencePopover } from "./chat-reference-popover";
 import { ChatSlashPopover } from "./chat-slash-popover";
-
-const REFERENCE_CACHE_TTL_MS = 20_000;
-const referenceQueryCache = new Map<
-  string,
-  { items: ChatEntityReference[]; fetchedAt: number }
->();
-
-function collectLocalWorkspaceDraftReferences(
-  snapshot: WorkspaceSnapshot | undefined,
-  search: string,
-  kindFilter: ChatReferenceKind | null,
-): ChatEntityReference[] {
-  if (!snapshot) return [];
-  const candidates: ChatEntityReference[] = [];
-  const normalized = search.trim().toLowerCase();
-
-  for (const tab of snapshot.tabs) {
-    if (!tab.href.startsWith("/studio")) continue;
-    const url = new URL(tab.href, "https://workspace.local");
-    const draftId = url.searchParams.get("draft") || "default";
-    let kind: ChatReferenceKind = "narration";
-    if (url.pathname === "/studio/video") kind = "video";
-    else if (url.pathname === "/studio/image") kind = "image";
-    else if (url.pathname === "/studio/music") kind = "music";
-    else if (url.pathname === "/studio/analysis") kind = "analysis";
-
-    if (kindFilter && kind !== kindFilter) continue;
-
-    const cleanTitle =
-      tab.title?.trim() || `${kind[0]!.toUpperCase()}${kind.slice(1)} draft`;
-    if (
-      /^draft$/i.test(cleanTitle) ||
-      /^(image|video|music|analysis) draft$/i.test(cleanTitle)
-    ) {
-      if (!normalized.includes("draft")) continue;
-    }
-
-    if (
-      normalized &&
-      !`${cleanTitle} ${kind} draft`.toLowerCase().includes(normalized)
-    ) {
-      continue;
-    }
-
-    candidates.push({
-      uri: formatChatEntityUri({ kind, id: `draft_${draftId}` }),
-      kind,
-      id: `draft_${draftId}`,
-      title: cleanTitle,
-      subtitle: "Unsaved workspace draft",
-      metaLabel: "Draft",
-      href: tab.href,
-      isLocalDraft: true,
-      updatedAt: tab.visitedAt ?? 0,
-    });
-  }
-
-  return candidates.slice(0, 5);
-}
-
-function filterAndRankClientReferences(
-  pool: readonly ChatEntityReference[],
-  search: string,
-  kindFilter: ChatReferenceKind | null,
-  activeRoute: string,
-): ChatEntityReference[] {
-  const normalized = search.trim().toLowerCase();
-  const terms = normalized ? normalized.split(/\s+/).filter(Boolean) : [];
-
-  const scored: Array<{ item: ChatEntityReference; score: number }> = [];
-
-  for (const item of pool) {
-    if (kindFilter && item.kind !== kindFilter) continue;
-
-    let score = 0;
-    if (
-      activeRoute &&
-      item.href &&
-      !item.href.startsWith("#") &&
-      activeRoute.startsWith(item.href)
-    ) {
-      score += 400;
-    }
-
-    if (terms.length > 0) {
-      const titleLower = item.title.toLowerCase();
-      const kindLower = referenceKindLabel(
-        item.kind,
-        item.characterKind,
-      ).toLowerCase();
-      const haystack = [
-        titleLower,
-        item.subtitle?.toLowerCase() ?? "",
-        item.id.toLowerCase(),
-        item.subId?.toLowerCase() ?? "",
-        kindLower,
-      ].join(" ");
-
-      if (!terms.every((t) => haystack.includes(t))) continue;
-
-      if (titleLower === normalized) score += 260;
-      else if (titleLower.startsWith(normalized)) score += 180;
-      else if (titleLower.includes(normalized)) score += 110;
-      else score += 45;
-    }
-
-    scored.push({ item, score });
-  }
-
-  scored.sort(
-    (a, b) =>
-      b.score - a.score || (b.item.updatedAt ?? 0) - (a.item.updatedAt ?? 0),
-  );
-
-  return scored.slice(0, 24).map((entry) => entry.item);
-}
+import { useStudioReferencePicker } from "./use-studio-reference-picker";
 
 export function ChatComposer(): JSX.Element {
   const chat = useChat();
-  const workspace = useOptionalWorkspace();
   const activeView = useActiveChatViewContext();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastFocusSeqRef = useRef(0);
@@ -172,63 +46,6 @@ export function ChatComposer(): JSX.Element {
   const [selectedSlash, setSelectedSlash] = useState<SlashCommandId | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
-
-  const [selectedReferences, setSelectedReferences] = useState<
-    ChatEntityReference[]
-  >([]);
-  const [catalogReferences, setCatalogReferences] = useState<
-    ChatEntityReference[]
-  >(() => referenceQueryCache.get("limit=50")?.items ?? []);
-  const [queryReferences, setQueryReferences] = useState<
-    ChatEntityReference[]
-  >([]);
-  const [referencesLoading, setReferencesLoading] = useState(false);
-  const [hashSelectedIndex, setHashSelectedIndex] = useState(0);
-  const [dismissedHashKey, setDismissedHashKey] = useState<string | null>(null);
-
-  // Pre-warm the Studio reference catalog when ChatComposer mounts and on Studio mutations
-  // so typing `#` opens the reference list immediately without a loading flash.
-  useEffect(() => {
-    let cancelled = false;
-    const warmKey = "limit=50";
-
-    const loadCatalog = (force = false) => {
-      const cached = referenceQueryCache.get(warmKey);
-      if (
-        !force &&
-        cached &&
-        Date.now() - cached.fetchedAt < REFERENCE_CACHE_TTL_MS
-      ) {
-        setCatalogReferences(cached.items);
-        return;
-      }
-      studioJson<{ items: ChatEntityReference[] }>(
-        `/api/v1/chat/references?${warmKey}`,
-      )
-        .then((res) => {
-          if (cancelled) return;
-          const items = Array.isArray(res.items) ? res.items : [];
-          referenceQueryCache.set(warmKey, { items, fetchedAt: Date.now() });
-          setCatalogReferences(items);
-        })
-        .catch(() => undefined);
-    };
-
-    loadCatalog(false);
-    const onMutation = () => {
-      referenceQueryCache.clear();
-      loadCatalog(true);
-    };
-    if (typeof window !== "undefined") {
-      window.addEventListener(STUDIO_MUTATION_EVENT, onMutation);
-    }
-    return () => {
-      cancelled = true;
-      if (typeof window !== "undefined") {
-        window.removeEventListener(STUDIO_MUTATION_EVENT, onMutation);
-      }
-    };
-  }, []);
 
   // Consume external initialSlashCommand requests from openChat({ initialSlashCommand }).
   useEffect(() => {
@@ -281,153 +98,29 @@ export function ChatComposer(): JSX.Element {
       ? Math.min(selectedIndex, filteredCommands.length - 1)
       : 0;
 
-  const selectedReferenceUris = useMemo(
-    () => new Set(selectedReferences.map((ref) => ref.uri)),
-    [selectedReferences],
-  );
-
-  const activeHashTrigger = useMemo(
-    () => extractActiveHashTrigger(text, cursorOffset, []),
-    [cursorOffset, text],
-  );
-
-  const currentHashKey = activeHashTrigger
-    ? `${activeHashTrigger.startOffset}:${activeHashTrigger.rawQuery}`
-    : null;
-
-  const hashPopoverOpen =
-    !slashPopoverOpen &&
-    activeHashTrigger !== null &&
-    dismissedHashKey !== currentHashKey;
-
-  const activeRoute = activeView?.route ?? "";
-  const hashSearch = activeHashTrigger?.search ?? "";
-  const hashKindFilter = activeHashTrigger?.kindFilter ?? null;
-
-  // Fetch deep server matches when `#` is active (especially for specific `#kind:` filters or search queries).
-  useEffect(() => {
-    if (!hashPopoverOpen) {
-      setQueryReferences([]);
-      setReferencesLoading(false);
-      return;
-    }
-
-    // Bare `#` is already satisfied by the pre-warmed 50-item catalog once loaded.
-    if (!hashSearch && !hashKindFilter && catalogReferences.length > 0) {
-      setQueryReferences([]);
-      setReferencesLoading(false);
-      return;
-    }
-
-    const params = new URLSearchParams();
-    if (hashSearch) {
-      params.set("q", hashSearch);
-    }
-    if (hashKindFilter) {
-      params.set("kind", hashKindFilter);
-    }
-    if (activeRoute) {
-      params.set("activeRoute", activeRoute);
-    }
-    params.set("limit", "30");
-
-    const cacheKey = params.toString();
-    const cached = referenceQueryCache.get(cacheKey);
-    if (cached && Date.now() - cached.fetchedAt < REFERENCE_CACHE_TTL_MS) {
-      setQueryReferences(cached.items);
-      setReferencesLoading(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    setReferencesLoading(true);
-
-    const delayMs = hashSearch.length > 0 ? 60 : 0;
-    const timer = setTimeout(() => {
-      studioJson<{ items: ChatEntityReference[] }>(
-        `/api/v1/chat/references?${cacheKey}`,
-        { signal: controller.signal },
-      )
-        .then((res) => {
-          if (controller.signal.aborted) return;
-          const items = Array.isArray(res.items) ? res.items : [];
-          referenceQueryCache.set(cacheKey, {
-            items,
-            fetchedAt: Date.now(),
-          });
-          setQueryReferences(items);
-          setReferencesLoading(false);
-        })
-        .catch(() => {
-          if (controller.signal.aborted) return;
-          setReferencesLoading(false);
-        });
-    }, delayMs);
-
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [
-    activeRoute,
-    catalogReferences.length,
-    hashKindFilter,
-    hashPopoverOpen,
-    hashSearch,
-  ]);
-
-  const combinedReferences = useMemo(() => {
-    if (!hashPopoverOpen || !activeHashTrigger) return [];
-
-    const mergedPoolMap = new Map<string, ChatEntityReference>();
-    for (const item of queryReferences) {
-      if (!selectedReferenceUris.has(item.uri)) {
-        mergedPoolMap.set(item.uri, item);
-      }
-    }
-    for (const item of catalogReferences) {
-      if (
-        !selectedReferenceUris.has(item.uri) &&
-        !mergedPoolMap.has(item.uri)
-      ) {
-        mergedPoolMap.set(item.uri, item);
-      }
-    }
-
-    const localDrafts = collectLocalWorkspaceDraftReferences(
-      workspace?.state,
-      activeHashTrigger.search,
-      activeHashTrigger.kindFilter,
-    );
-    for (const draft of localDrafts) {
-      if (
-        !selectedReferenceUris.has(draft.uri) &&
-        !mergedPoolMap.has(draft.uri)
-      ) {
-        mergedPoolMap.set(draft.uri, draft);
-      }
-    }
-
-    return filterAndRankClientReferences(
-      Array.from(mergedPoolMap.values()),
-      activeHashTrigger.search,
-      activeHashTrigger.kindFilter,
-      activeRoute,
-    );
-  }, [
+  const {
+    selectedReferences,
     activeHashTrigger,
-    activeRoute,
-    catalogReferences,
     hashPopoverOpen,
-    queryReferences,
-    selectedReferenceUris,
-    workspace?.state,
-  ]);
-
-  const safeHashIndex =
-    combinedReferences.length > 0
-      ? Math.min(hashSelectedIndex, combinedReferences.length - 1)
-      : 0;
+    combinedReferences,
+    referencesLoading,
+    catalogLoaded,
+    safeHashIndex,
+    setHashSelectedIndex,
+    selectReference: handleSelectReference,
+    removeReference: handleRemoveReference,
+    clearReferences,
+    resetOnTextChange,
+    handleHashKeyDown,
+  } = useStudioReferencePicker({
+    text,
+    setText,
+    cursorOffset,
+    setCursorOffset,
+    textareaRef,
+    activeRoute: activeView?.route ?? "",
+    suppressed: slashPopoverOpen,
+  });
 
   const handleSelectSlashEntry = useCallback(
     (entry: SlashCommandEntry) => {
@@ -435,7 +128,7 @@ export function ChatComposer(): JSX.Element {
         setText("");
         setCursorOffset(0);
         setSelectedSlash(null);
-        setSelectedReferences([]);
+        clearReferences();
         setDismissedQuery(null);
         chat.startNewThread();
         return;
@@ -447,51 +140,8 @@ export function ChatComposer(): JSX.Element {
       setDismissedQuery(null);
       textareaRef.current?.focus();
     },
-    [chat],
+    [chat, clearReferences],
   );
-
-  const handleSelectReference = useCallback(
-    (ref: ChatEntityReference) => {
-      if (!activeHashTrigger) return;
-      const before = text.slice(0, activeHashTrigger.startOffset);
-      const after = text.slice(activeHashTrigger.endOffset);
-      let nextText: string;
-      let nextCursor: number;
-
-      if (before.length === 0) {
-        nextText = after.replace(/^\s+/, "");
-        nextCursor = 0;
-      } else if (before.endsWith(" ") && after.startsWith(" ")) {
-        nextText = `${before}${after.slice(1)}`;
-        nextCursor = before.length;
-      } else {
-        nextText = `${before}${after}`;
-        nextCursor = before.length;
-      }
-
-      setText(nextText);
-      setCursorOffset(nextCursor);
-      setHashSelectedIndex(0);
-      setDismissedHashKey(null);
-      setSelectedReferences((prev) => {
-        if (prev.some((item) => item.uri === ref.uri)) return prev;
-        return [...prev, ref];
-      });
-
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el) return;
-        el.focus();
-        el.setSelectionRange(nextCursor, nextCursor);
-      });
-    },
-    [activeHashTrigger, text],
-  );
-
-  const handleRemoveReference = useCallback((uri: string) => {
-    setSelectedReferences((prev) => prev.filter((item) => item.uri !== uri));
-    textareaRef.current?.focus();
-  }, []);
 
   const handleOpenReferenceRoute = useCallback(
     (href: string) => {
@@ -528,7 +178,7 @@ export function ChatComposer(): JSX.Element {
       setText("");
       setCursorOffset(0);
       setSelectedSlash(null);
-      setSelectedReferences([]);
+      clearReferences();
       chat.startNewThread();
       return;
     }
@@ -547,18 +197,16 @@ export function ChatComposer(): JSX.Element {
     setText("");
     setCursorOffset(0);
     setSelectedSlash(null);
-    setSelectedReferences([]);
+    clearReferences();
     setDismissedQuery(null);
-    setDismissedHashKey(null);
     setSelectedIndex(0);
-    setHashSelectedIndex(0);
 
     await chat.sendMessage({
       text: effectiveText,
       slashCommand: effectiveSlash,
       ...(refsToSend ? { references: refsToSend } : {}),
     });
-  }, [chat, selectedReferences, selectedSlash, text]);
+  }, [chat, clearReferences, selectedReferences, selectedSlash, text]);
 
   const activeSlashSpec = getSlashCommand(selectedSlash);
   const placeholder = activeSlashSpec
@@ -583,7 +231,7 @@ export function ChatComposer(): JSX.Element {
       ) : hashPopoverOpen && activeHashTrigger ? (
         <ChatReferencePopover
           items={combinedReferences}
-          loading={referencesLoading && catalogReferences.length === 0}
+          loading={referencesLoading && !catalogLoaded}
           kindFilter={activeHashTrigger.kindFilter}
           selectedIndex={safeHashIndex}
           onHoverIndex={setHashSelectedIndex}
@@ -637,12 +285,9 @@ export function ChatComposer(): JSX.Element {
             setText(nextValue);
             setCursorOffset(nextPos);
             setSelectedIndex(0);
-            setHashSelectedIndex(0);
+            resetOnTextChange();
             if (dismissedQuery && dismissedQuery !== nextValue) {
               setDismissedQuery(null);
-            }
-            if (dismissedHashKey) {
-              setDismissedHashKey(null);
             }
           }}
           onSelect={(event) => {
@@ -695,45 +340,8 @@ export function ChatComposer(): JSX.Element {
               }
             }
 
-            if (hashPopoverOpen) {
-              if (
-                event.key === "ArrowDown" &&
-                combinedReferences.length > 0
-              ) {
-                event.preventDefault();
-                setHashSelectedIndex(
-                  (prev) => (prev + 1) % combinedReferences.length,
-                );
-                return;
-              }
-              if (
-                event.key === "ArrowUp" &&
-                combinedReferences.length > 0
-              ) {
-                event.preventDefault();
-                setHashSelectedIndex(
-                  (prev) =>
-                    (prev - 1 + combinedReferences.length) %
-                    combinedReferences.length,
-                );
-                return;
-              }
-              if (
-                event.key === "Tab" ||
-                (event.key === "Enter" && !event.shiftKey)
-              ) {
-                event.preventDefault();
-                if (combinedReferences.length > 0) {
-                  const chosen = combinedReferences[safeHashIndex];
-                  if (chosen) handleSelectReference(chosen);
-                }
-                return;
-              }
-              if (event.key === "Escape") {
-                event.preventDefault();
-                setDismissedHashKey(currentHashKey);
-                return;
-              }
+            if (handleHashKeyDown(event)) {
+              return;
             }
 
             if (

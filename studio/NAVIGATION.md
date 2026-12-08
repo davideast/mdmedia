@@ -5,7 +5,7 @@ The prototype and its measurements are preserved on branch
 `prototype/studio-navigation` (stress-test commit `3f3df3f`). Production uses the
 existing Studio components and authorization, with one active route and no tab strip.
 
-- Drafts, Library, Activity, Storyboards, Productions, Playlists, Downloads, and Settings are stable destinations.
+- Drafts, Library, Activity, Storyboards, Prototypes, Productions, Playlists, Downloads, and Settings are stable destinations.
   Productions and their cuts are work items (Find work, pins, Recent); see `docs/studio-productions-api.md`.
 - Create narration starts an independent draft. Drafts are saved per account on
   this browser, including narration settings; they do not sync between devices.
@@ -47,3 +47,11 @@ Old `/productions/{id}/storyboard` URLs redirect with query state preserved.
 Workspace recovery canonicalizes those routes without dropping unsaved fields or
 pins. Productions remain separate; handoff from storyboards is a later feature.
 See `docs/storyboards/README.md` for persistence, authorization, and migration.
+
+## Live prototypes
+
+Prototypes is an independent prompt-first destination at `/prototypes`. Each
+prototype has its own record, title, prompt thread, and binary container snapshot.
+`/prototypes/{id}` opens the prompt thread alongside the live preview stage by
+default; `?view=code&file={path}` opens the tertiary code and container-logs
+drawer without creating a second work item in Recent, Pinned, or Find work.

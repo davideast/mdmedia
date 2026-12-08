@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
+import net from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -43,6 +44,34 @@ async function run(args, overrides = {}) {
   }
 }
 
+function isTcpListening(targetPort) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: '127.0.0.1', port: Number(targetPort) });
+    socket.once('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once('error', () => {
+      socket.destroy();
+      resolve(false);
+    });
+  });
+}
+
+async function startCompanionIfIdle() {
+  const runtimePort = process.env.PROTOTYPE_RUNTIME_PORT || '3102';
+  const previewPort = process.env.PROTOTYPE_PREVIEW_PORT || '3103';
+  if ((await isTcpListening(runtimePort)) || (await isTcpListening(previewPort))) {
+    return null;
+  }
+  const companion = spawn(process.execPath, ['scripts/prototype-runtime-server.mjs'], {
+    cwd: studio,
+    env: { ...env, PROTOTYPE_RUNTIME_PORT: runtimePort, PROTOTYPE_PREVIEW_PORT: previewPort },
+    stdio: 'inherit',
+  });
+  return companion;
+}
+
 try {
   if (action === 'build') {
     const dist = '.next-hosted-staged';
@@ -50,18 +79,28 @@ try {
     await run(['scripts/build-offline-worker.mjs', dist, `${dist}/sw.js`]);
   } else if (action === 'preview') {
     await copyFile('.next-hosted-staged/sw.js', 'public/sw-preview.js');
-    await run([next, 'start', '--hostname', '127.0.0.1', '--port', process.env.MDMEDIA_PREVIEW_PORT || '3100'], {
-      MDMEDIA_DIST_DIR: '.next-hosted-staged',
-      NODE_OPTIONS: `${env.NODE_OPTIONS || ''} --import ${pathToFileURL(join(studio, 'node_modules/@pyric/cli/dist/register/index.js')).href}`.trim(),
-    });
+    const companion = await startCompanionIfIdle();
+    try {
+      await run([next, 'start', '--hostname', '127.0.0.1', '--port', process.env.MDMEDIA_PREVIEW_PORT || '3100'], {
+        MDMEDIA_DIST_DIR: '.next-hosted-staged',
+        NODE_OPTIONS: `${env.NODE_OPTIONS || ''} --import ${pathToFileURL(join(studio, 'node_modules/@pyric/cli/dist/register/index.js')).href}`.trim(),
+      });
+    } finally {
+      companion?.kill('SIGTERM');
+    }
   } else if (action === 'start') {
     if (!existsSync('.next-hosted/BUILD_ID')) throw new Error('No live hosted build. Build and release Studio first.');
-    await run([
-      'node_modules/@pyric/cli/dist/cli/index.js', 'sandbox', '--hosted', '--no-open',
-      '--host', '127.0.0.1', '--port', backendPort,
-      ...(process.env.MDMEDIA_ALLOWED_DEV_ORIGINS ? ['--allowed-host', process.env.MDMEDIA_ALLOWED_DEV_ORIGINS] : []),
-      '--', next, 'start', '--hostname', '127.0.0.1', '--port', port,
-    ], { MDMEDIA_DIST_DIR: '.next-hosted' });
+    const companion = await startCompanionIfIdle();
+    try {
+      await run([
+        'node_modules/@pyric/cli/dist/cli/index.js', 'sandbox', '--hosted', '--no-open',
+        '--host', '127.0.0.1', '--port', backendPort,
+        ...(process.env.MDMEDIA_ALLOWED_DEV_ORIGINS ? ['--allowed-host', process.env.MDMEDIA_ALLOWED_DEV_ORIGINS] : []),
+        '--', next, 'start', '--hostname', '127.0.0.1', '--port', port,
+      ], { MDMEDIA_DIST_DIR: '.next-hosted' });
+    } finally {
+      companion?.kill('SIGTERM');
+    }
   } else {
     throw new Error('Usage: node scripts/hosted-server.mjs build|preview|start');
   }

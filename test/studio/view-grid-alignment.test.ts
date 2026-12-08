@@ -125,5 +125,15 @@ describe("Modern CSS Grid & Named Alignment Track Architecture (intrinsic-ui-cra
       expect(playlistsPage).toMatch(/viewGrid\s+gridVariant="wide"/);
       expect(playlistsPage).not.toContain("grid gap-6 p-6 pb-28");
     });
+
+    it("PrototypeListPage uses viewGrid with gridVariant='wide' without mx-auto or pt-* nudges", () => {
+      const prototypesList = readFileSync(
+        resolve(import.meta.dir, "../../studio/src/components/prototypes/prototype-list.tsx"),
+        "utf8",
+      );
+      expect(prototypesList).toMatch(/viewGrid[\s\S]{0,40}gridVariant="wide"/);
+      expect(prototypesList).not.toContain("mx-auto");
+      expect(prototypesList).not.toMatch(/\bpt-(?:\d+|px|\[[^\]]+\])\b/);
+    });
   });
 });

@@ -5,7 +5,9 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { cn } from "cn";
 import {
+  Blocks,
   Check,
+  ChevronDown,
   Download,
   ExternalLink,
   FileText,
@@ -33,6 +35,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ComposerSettings } from "@/components/studio/composer-settings";
@@ -43,6 +52,11 @@ import { ChatPanel } from "@/components/chat/chat-panel";
 import { useOptionalChat } from "@/components/chat/chat-provider";
 import { useNarration } from "@/components/shell/narration-provider";
 import { InspectorSlot, useHasInspector } from "@/components/shell/inspector-slot";
+import {
+  PrototypeChatSlot,
+  usePrototypeChatMeta,
+} from "@/components/shell/prototype-chat-slot";
+import { prototypeRoute } from "@/lib/prototype";
 import { storyboardRoute } from "@/lib/storyboard";
 import { WorkbenchPanel } from "@/components/shell/workbench-panel";
 import type { HeaderAction, HeaderActions } from "@/components/shell/header-action";
@@ -542,6 +556,7 @@ export function ContextPanel({
   const pathname = usePathname();
   const hasInspector = useHasInspector();
   const chat = useOptionalChat();
+  const protoChat = usePrototypeChatMeta();
   const isStudio = pathname === "/studio";
   const isStudioSubroute = pathname.startsWith("/studio/");
   const isNarration = pathname.startsWith("/narration/");
@@ -549,6 +564,7 @@ export function ContextPanel({
   const isMediaItem = MEDIA_ROUTE.test(pathname);
   const isProduction = /^\/productions\/[^/]+(?:\/cuts\/[^/]+)?$/.test(pathname);
   const isStoryboard = storyboardRoute(pathname) !== null;
+  const isPrototype = prototypeRoute(pathname) !== null;
   const hasInspectorForRoute =
     isStudio ||
     isStudioSubroute ||
@@ -557,19 +573,26 @@ export function ContextPanel({
     isMediaItem ||
     isProduction ||
     isStoryboard ||
+    isPrototype ||
     hasInspector;
   const sectionLabel = isProduction
     ? "Production details"
     : isStoryboard
       ? "Story details"
-      : isStudio
-        ? "Voice"
-        : isTree || isMediaItem || isStudioSubroute
-          ? "Details"
-          : "Sharing";
+      : isPrototype
+        ? "Prototype details"
+        : isStudio
+          ? "Voice"
+          : isTree || isMediaItem || isStudioSubroute
+            ? "Details"
+            : "Sharing";
   const SectionIcon = isStudio ? SlidersHorizontal : Info;
   const effectiveMode =
     !hasInspectorForRoute || chat?.rightMode === "chat" ? "chat" : "inspector";
+  const showPrototypeChat =
+    isPrototype &&
+    effectiveMode === "chat" &&
+    protoChat.panelView === "prototype";
 
   if (docked) {
     return (
@@ -644,12 +667,125 @@ export function ContextPanel({
     );
   }
 
+  if (showPrototypeChat) {
+    const otherStudioThreads = (chat?.threads ?? [])
+      .filter((t) => t.id !== chat?.activeThreadId)
+      .slice(0, 8);
+
+    const prototypeChatSwitcherNode = (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            data-testid="prototype-chat-switcher"
+            aria-label="Switch prototype or Studio chat"
+            className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-[12px] font-semibold text-foreground transition-colors hover:bg-muted"
+          >
+            <Blocks size={12.5} className="shrink-0 text-ink-muted" />
+            <span className="truncate">{protoChat.title || "Prototype"}</span>
+            <ChevronDown size={13} className="shrink-0 text-ink-muted" />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="w-64">
+          <DropdownMenuItem
+            data-testid="prototype-chat-option-prototype"
+            onSelect={() => protoChat.setPanelView("prototype")}
+            className="flex items-center justify-between gap-2"
+          >
+            <span className="flex min-w-0 flex-1 items-center gap-2">
+              <Blocks size={14} className="shrink-0" />
+              <span className="truncate text-xs font-semibold">
+                {`${protoChat.title || "Prototype"} (Prototype chat)`}
+              </span>
+            </span>
+            <Check size={13} className="shrink-0 text-foreground" />
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          {chat?.activeThreadId ? (
+            <DropdownMenuItem
+              data-testid="prototype-chat-option-active-thread"
+              onSelect={() => protoChat.setPanelView("studio-thread")}
+            >
+              <MessageSquare size={14} className="shrink-0" />
+              <span className="min-w-0 flex-1 truncate text-xs">
+                {`${chat.activeThreadTitle || "Studio chat"} · Active thread`}
+              </span>
+            </DropdownMenuItem>
+          ) : null}
+          {otherStudioThreads.map((thread) => (
+            <DropdownMenuItem
+              key={thread.id}
+              data-testid={`prototype-chat-option-thread-${thread.id}`}
+              onSelect={() => {
+                void chat?.selectThread(thread.id);
+                protoChat.setPanelView("studio-thread");
+              }}
+            >
+              <MessageSquare size={14} className="shrink-0 text-ink-muted" />
+              <span className="min-w-0 flex-1 truncate text-xs">
+                {thread.title || "Untitled chat"}
+              </span>
+            </DropdownMenuItem>
+          ))}
+          <DropdownMenuItem
+            data-testid="prototype-chat-option-new-thread"
+            onSelect={() => {
+              chat?.startNewThread();
+              protoChat.setPanelView("studio-thread");
+            }}
+          >
+            <Plus size={14} className="shrink-0" />
+            <span className="text-xs">New Studio thread</span>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    );
+
+    const switchToInspectorAction: HeaderAction = {
+      icon: SlidersHorizontal,
+      label: "Switch to inspector",
+      onClick: () => chat?.setRightMode("inspector"),
+    };
+    const collapsePrototypeChatAction: HeaderAction | undefined =
+      onToggleDock !== undefined
+        ? {
+            icon: PanelRightClose,
+            label: "Collapse chat (⌘J)",
+            onClick: onToggleDock,
+            expanded: true,
+          }
+        : chat
+          ? {
+              icon: PanelRightClose,
+              label: "Close chat (⌘J)",
+              onClick: () => chat.closeChat(),
+            }
+          : undefined;
+    const prototypeChatActions: HeaderActions = collapsePrototypeChatAction
+      ? [switchToInspectorAction, collapsePrototypeChatAction]
+      : [switchToInspectorAction];
+
+    return (
+      <WorkbenchPanel
+        title={protoChat.title || "Prototype"}
+        titleNode={prototypeChatSwitcherNode}
+        actions={prototypeChatActions}
+        bodyClassName="overflow-hidden bg-background"
+        className="bg-background"
+      >
+        <PrototypeChatSlot />
+      </WorkbenchPanel>
+    );
+  }
+
   if (effectiveMode === "chat") {
     return (
-      <ChatPanel
-        onToggleDock={onToggleDock}
-        hasInspector={hasInspectorForRoute}
-      />
+      <div className="h-full min-h-0">
+        <ChatPanel
+          onToggleDock={onToggleDock}
+          hasInspector={hasInspectorForRoute}
+        />
+      </div>
     );
   }
 
@@ -681,6 +817,19 @@ export function ContextPanel({
   if (isProduction) return <WorkbenchPanel title="Production details" icon={<Info size={13} />} actions={inspectorActions} bodyClassName="p-4"><InspectorSlot /></WorkbenchPanel>;
 
   if (isStoryboard) return <WorkbenchPanel title="Story details" icon={<Info size={13} />} actions={inspectorActions} bodyClassName="p-4"><InspectorSlot /></WorkbenchPanel>;
+
+  if (isPrototype) {
+    return (
+      <WorkbenchPanel
+        title="Prototype details"
+        icon={<Info size={13} />}
+        actions={inspectorActions}
+        bodyClassName="p-4"
+      >
+        <InspectorSlot />
+      </WorkbenchPanel>
+    );
+  }
 
   if (isStudio) return <ComposerSettings actions={inspectorActions} />;
 

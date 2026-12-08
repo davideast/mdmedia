@@ -73,6 +73,18 @@ describe("Responsive Shell & Audio Player Architecture (intrinsic-ui-craft)", ()
     it("uses responsive padding for the floating player pill container", () => {
       expect(appShell).toContain("px-3 pb-3 sm:px-6 sm:pb-5");
     });
+
+    it("keeps mainContent inside a single unkeyed ResizablePanelGroup + MAIN panel so sidebar/chat/breakpoint toggles never remount live pages", () => {
+      const currentShell = readFileSync(appShellPath, "utf8");
+      // Never key ResizablePanelGroup by left/right rail visibility (which unmounts PrototypeEditor & BrowserContainer)
+      expect(currentShell).not.toContain('key={`layout-');
+      // Never switch mainContent between ResizablePanelGroup and a bare sibling branch when both rails dock or on mobile
+      expect(currentShell).not.toContain("showLeftResizable || showRightResizable ?");
+      // Always keep mainContent mounted inside the stable MAIN ResizablePanel
+      expect(currentShell).toMatch(
+        /<ResizablePanel\s+[^>]*id=\{MAIN\}[^>]*>\s*\{mainContent\}\s*<\/ResizablePanel>/,
+      );
+    });
   });
 
   describe("Responsive Drawer Toggles in WorkbenchPanel & NavRail", () => {

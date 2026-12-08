@@ -6,6 +6,9 @@ import type { Caller } from '@/lib/api-auth';
 import type { ApiKeyScope } from '@/lib/api-key-token';
 import type {
   ActiveViewContext,
+  ChatEffortLevel,
+  ChatEntityReference,
+  ChatModelName,
   ChatResultPart,
   ClientActionPayload,
   SlashCommandId,
@@ -24,6 +27,9 @@ export interface ChatToolContext {
   messageId: string;
   callId: string;
   viewContext: ActiveViewContext | null;
+  references?: readonly ChatEntityReference[];
+  model?: ChatModelName | null;
+  effort?: ChatEffortLevel | null;
   confirmedByUser: boolean;
   signal: AbortSignal;
 }

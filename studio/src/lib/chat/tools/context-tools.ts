@@ -24,6 +24,14 @@ import { musicResource } from '../../music-server';
 import { PlaylistOpError } from '../../playlist-ops';
 import { getPlaylist, listPlaylists, resolvePlaylistId } from '../../playlists-server';
 import { getProduction, getProductionCut, listProductions, ProductionError } from '../../productions-server';
+import { prototypePath } from '../../prototype';
+import {
+  getPrototype,
+  listPrototypes,
+  loadPrototypeSnapshotBinary,
+  PrototypeError,
+} from '../../prototype-server';
+import { decodeSnapshotBinary } from '../../prototypes/protocol';
 import { sfxResource } from '../../sfx-server';
 import { getStoryboard, listStoryboards } from '../../storyboard-server';
 import { walkTreeOrder } from '../../tree-helpers';
@@ -249,6 +257,9 @@ export interface ChatMediaReaderDeps {
   getPlaylist: typeof getPlaylist;
   listPlaylists: typeof listPlaylists;
   resolvePlaylistId: typeof resolvePlaylistId;
+  getPrototype: typeof getPrototype;
+  listPrototypes: typeof listPrototypes;
+  loadPrototypeSnapshotBinary: typeof loadPrototypeSnapshotBinary;
 }
 
 const DEFAULT_MEDIA_READER_DEPS: ChatMediaReaderDeps = {
@@ -271,6 +282,9 @@ const DEFAULT_MEDIA_READER_DEPS: ChatMediaReaderDeps = {
   getPlaylist,
   listPlaylists,
   resolvePlaylistId,
+  getPrototype,
+  listPrototypes,
+  loadPrototypeSnapshotBinary,
 };
 
 let mediaReaderDepsOverride: Partial<ChatMediaReaderDeps> | null = null;
@@ -403,6 +417,19 @@ async function buildFocusedItemDetails(caller: Caller, ctx: ChatToolContext): Pr
           cutLabel: cut?.label ?? view.title,
           status: cut?.status ?? null,
           lengthSeconds: cut?.lengthSeconds ?? null,
+        };
+      }
+      case 'prototype': {
+        if (!hasScope(caller, 'prototypes:read')) return null;
+        const proto = await deps.getPrototype(caller.uid, view.prototypeId);
+        return {
+          type: 'prototype',
+          id: proto.id,
+          title: proto.title,
+          template: proto.template,
+          revision: proto.prototype.revision,
+          fileCount: proto.prototype.fileCount,
+          lastPrompt: proto.lastPrompt ?? null,
         };
       }
       default:
@@ -1682,6 +1709,198 @@ export const readPlaylistTool: ChatToolDefinition<ReadPlaylistInput, Record<stri
   },
 };
 
+export interface ReadPrototypeInput {
+  prototypeId?: string;
+  path?: string;
+  offset?: number;
+  limit?: number;
+}
+
+function normalizeWorkspaceRelPath(rawPath: string): string {
+  return rawPath.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
+}
+
+const PRIORITY_PROTOTYPE_FILES = [
+  'package.json',
+  'src/App.tsx',
+  'src/App.jsx',
+  'src/main.tsx',
+  'server.mjs',
+  'index.html',
+];
+
+function isLikelyBinaryBytes(bytes: Uint8Array): boolean {
+  const sampleLen = Math.min(bytes.length, 512);
+  for (let i = 0; i < sampleLen; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+export const readPrototypeTool: ChatToolDefinition<ReadPrototypeInput, Record<string, unknown>> = {
+  name: 'read_prototype',
+  runningLabel: 'Reading prototype…',
+  kind: 'context',
+  policy: 'auto-read',
+  requiredScopes: ['prototypes:read'],
+  description:
+    'Reads a saved Studio interactive prototype’s metadata, file tree, and `/workspace` source code (or a specific file via `path`), or lists saved prototypes when `prototypeId` is omitted.',
+  parameters: {
+    type: 'object',
+    properties: {
+      prototypeId: {
+        type: 'string',
+        description:
+          'Prototype ID, exact title, `/prototypes/<id>` route, or `mdmedia://prototype/<id>` URI (defaults to active prototype when viewing one).',
+      },
+      path: {
+        type: 'string',
+        description: 'Optional workspace file path to inspect (e.g. "src/App.tsx" or "package.json").',
+      },
+      offset: {
+        type: 'number',
+        description: 'Character offset for source pagination (default 0).',
+      },
+      limit: {
+        type: 'number',
+        description: 'Maximum characters to return (default 12000, max 24000).',
+      },
+    },
+    additionalProperties: false,
+  },
+  async execute(input, ctx) {
+    const defaultId =
+      ctx.viewContext?.surface === 'prototype' ? ctx.viewContext.prototypeId : '';
+    const cleaned = (input.prototypeId ?? defaultId)
+      .trim()
+      .replace(/^mdmedia:\/\/prototype\//i, '')
+      .replace(/^\/prototypes\//i, '')
+      .split(/[?#]/)[0]!
+      .trim();
+
+    let rawId = cleaned;
+    try {
+      rawId = decodeURIComponent(cleaned);
+    } catch {
+      rawId = cleaned;
+    }
+
+    try {
+      const deps = mediaDeps();
+      if (!rawId) {
+        const { prototypes } = await deps.listPrototypes(ctx.caller.uid);
+        return {
+          modelSummary: {
+            mode: 'list',
+            prototypes: prototypes.slice(0, 30).map((pt) => ({
+              id: pt.id,
+              uri: `mdmedia://prototype/${pt.id}`,
+              href: prototypePath(pt.id),
+              title: pt.title,
+              template: pt.template,
+              fileCount: pt.fileCount,
+              lastPrompt: pt.lastPrompt ?? null,
+              updatedAt: pt.updatedAt,
+            })),
+          },
+        };
+      }
+
+      const resource = await deps.getPrototype(ctx.caller.uid, rawId).catch(async (err) => {
+        if (err instanceof PrototypeError && err.status === 404) {
+          const { prototypes } = await deps.listPrototypes(ctx.caller.uid);
+          const byTitle = prototypes.find(
+            (pt) => pt.title.trim().toLowerCase() === rawId.toLowerCase(),
+          );
+          if (byTitle) {
+            return deps.getPrototype(ctx.caller.uid, byTitle.id);
+          }
+        }
+        throw err;
+      });
+
+      const { binaryFrame } = await deps.loadPrototypeSnapshotBinary(ctx.caller.uid, resource.id);
+      const snapshot = decodeSnapshotBinary(binaryFrame);
+      const decoder = new TextDecoder('utf-8', { fatal: false });
+
+      const fileEntries = snapshot.entries
+        .filter((entry) => entry.type === 'file')
+        .map((entry) => ({
+          relPath: normalizeWorkspaceRelPath(entry.path),
+          data: entry.data ?? new Uint8Array(0),
+        }))
+        .filter((entry) => entry.relPath.length > 0);
+
+      const files = fileEntries.map((f) => f.relPath);
+      const requestedPath = input.path?.trim()
+        ? normalizeWorkspaceRelPath(input.path.trim())
+        : '';
+
+      let formattedSource = '';
+      if (requestedPath) {
+        const matched = fileEntries.find((f) => f.relPath === requestedPath);
+        if (!matched) {
+          return errorOutcome(
+            'file_not_found',
+            `File "${requestedPath}" was not found in prototype "${resource.title}". Available files: ${files.join(', ') || 'none'}.`,
+          );
+        }
+        formattedSource = isLikelyBinaryBytes(matched.data)
+          ? `[binary file: ${matched.data.byteLength} bytes]`
+          : decoder.decode(matched.data);
+      } else {
+        const ordered = [...fileEntries].sort((a, b) => {
+          const ai = PRIORITY_PROTOTYPE_FILES.indexOf(a.relPath);
+          const bi = PRIORITY_PROTOTYPE_FILES.indexOf(b.relPath);
+          if (ai !== -1 && bi !== -1) return ai - bi;
+          if (ai !== -1) return -1;
+          if (bi !== -1) return 1;
+          return a.relPath.localeCompare(b.relPath);
+        });
+        const blocks: string[] = [];
+        for (const entry of ordered) {
+          if (isLikelyBinaryBytes(entry.data)) {
+            blocks.push(`=== ${entry.relPath} ===\n[binary file: ${entry.data.byteLength} bytes]`);
+          } else {
+            blocks.push(`=== ${entry.relPath} ===\n${decoder.decode(entry.data)}`);
+          }
+        }
+        formattedSource = blocks.join('\n\n');
+      }
+
+      const slice = sliceTextWindow(formattedSource, input.offset, input.limit);
+      return {
+        modelSummary: {
+          mode: 'detail',
+          prototype: {
+            id: resource.id,
+            uri: `mdmedia://prototype/${resource.id}`,
+            href: prototypePath(resource.id),
+            title: resource.title,
+            template: resource.template,
+            revision: resource.prototype.revision,
+            fileCount: files.length,
+            lastPrompt: resource.lastPrompt ?? null,
+            files,
+            path: requestedPath || null,
+            content: slice.text,
+            offset: slice.offset,
+            limit: slice.limit,
+            totalChars: slice.totalChars,
+            hasMore: slice.hasMore,
+            nextOffset: slice.nextOffset,
+          },
+        },
+      };
+    } catch (error) {
+      if (error instanceof PrototypeError) {
+        return errorOutcome(error.code, error.message);
+      }
+      throw error;
+    }
+  },
+};
+
 export const CONTEXT_TOOLS: readonly ChatToolDefinition<any, any>[] = [
   getActiveViewContextTool,
   readMediaItemTool,
@@ -1693,5 +1912,6 @@ export const CONTEXT_TOOLS: readonly ChatToolDefinition<any, any>[] = [
   readStoryboardTool,
   readCharacterTool,
   readPlaylistTool,
+  readPrototypeTool,
   listActivityTool,
 ];

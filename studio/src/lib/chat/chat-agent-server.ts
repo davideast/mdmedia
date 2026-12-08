@@ -12,8 +12,6 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { Interactions } from '@google/genai';
-import { createGeminiClient } from 'mdmedia/tts';
 import type { Caller } from '../api-auth';
 import { validMediaId } from '../image-request';
 import {
@@ -21,6 +19,17 @@ import {
   getServerChatStore,
   type ChatStorePort,
 } from './chat-store-server';
+import {
+  configuredChatModel,
+  defaultInteractionsClient,
+  extractThoughtHeadline,
+  isAbortError,
+  runSingleInteractionStep,
+  type ChatInteractionsClient,
+  type InteractionFunctionResultStep,
+  type InteractionInput,
+  type InteractionToolChoice,
+} from './interactions-stream';
 import { recommendedToolForReferenceKind } from './references';
 import { extractLeadingSlashCommand, getSlashCommand } from './slash-commands';
 import {
@@ -28,6 +37,7 @@ import {
   getAllowedToolsForCaller,
   getChatTool,
   toGeminiFunctionDeclarations,
+  type ChatToolDefinition,
 } from './tools';
 import {
   DEFAULT_CHAT_EFFORT,
@@ -48,28 +58,47 @@ import {
   type StoredChatMessage,
 } from './types';
 
-export { DEFAULT_CHAT_EFFORT, DEFAULT_CHAT_MODEL };
+export {
+  DEFAULT_CHAT_EFFORT,
+  DEFAULT_CHAT_MODEL,
+  configuredChatModel,
+  extractThoughtHeadline,
+  type ChatInteractionsClient,
+};
 export const MAX_TOOL_STEPS = 5;
-const MAX_HEADLINE_CHARS = 96;
 
-export interface ChatInteractionsClient {
-  create(
-    params: Interactions.CreateModelInteractionParamsStreaming,
-    options?: { maxRetries?: number; fetchOptions?: { signal?: AbortSignal } },
-  ): Promise<AsyncIterable<Interactions.InteractionSSEEvent>>;
-}
-
-function defaultInteractionsClient(): ChatInteractionsClient {
-  const client = createGeminiClient();
-  return {
-    create(params, options) {
-      return client.interactions.create({ ...params, stream: true }, options);
-    },
-  };
-}
-
-export function configuredChatModel(): string {
-  return process.env.STUDIO_CHAT_MODEL?.trim() || DEFAULT_CHAT_MODEL;
+export function computeSlashStepToolChoice(
+  stepIndex: number,
+  slashCommand: SlashCommandId | null | undefined,
+  allowedTools: readonly ChatToolDefinition[],
+  allowedToolNames: ReadonlySet<string>,
+): InteractionToolChoice {
+  if (stepIndex > 0) return 'auto';
+  const entry = getSlashCommand(slashCommand);
+  if (!entry?.toolName || !allowedToolNames.has(entry.toolName)) {
+    return 'auto';
+  }
+  if (entry.pinMode === 'single') {
+    return {
+      allowed_tools: {
+        mode: 'any',
+        tools: [entry.toolName],
+      },
+    };
+  }
+  if (entry.pinMode === 'context-then-tool') {
+    const contextReaders = allowedTools
+      .filter((t) => t.kind === 'context' && t.policy === 'auto-read')
+      .map((t) => t.name);
+    const tools = Array.from(new Set([...contextReaders, entry.toolName]));
+    return {
+      allowed_tools: {
+        mode: 'any',
+        tools,
+      },
+    };
+  }
+  return 'auto';
 }
 
 export function formatSseEvent(event: ChatSseEvent): string {
@@ -98,24 +127,6 @@ export function parseSseFrames(raw: string): ChatSseEvent[] {
     }
   }
   return events;
-}
-
-/**
- * Extracts a concise `**Bold Headline**` or clean first line (<= 96 chars)
- * from a Gemini thought summary chunk, matching `progressLine` in video analysis.
- */
-export function extractThoughtHeadline(text: string): string | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  const boldMatch = /^\*\*([^*]+)\*\*/.exec(trimmed);
-  const candidate = (boldMatch ? boldMatch[1]! : trimmed.split('\n')[0] ?? '')
-    .replace(/[*_`#]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!candidate) return null;
-  return candidate.length > MAX_HEADLINE_CHARS
-    ? `${candidate.slice(0, MAX_HEADLINE_CHARS - 1).trimEnd()}…`
-    : candidate;
 }
 
 export function buildActiveViewPromptBlock(viewContext: ActiveViewContext | null): string | null {
@@ -188,6 +199,15 @@ export function buildActiveViewPromptBlock(viewContext: ActiveViewContext | null
       lines.push(`title: ${viewContext.title}`);
       if (typeof viewContext.selectedShotIndex === 'number') {
         lines.push(`selectedShotIndex: ${viewContext.selectedShotIndex}`);
+      }
+      break;
+    }
+    case 'prototype': {
+      lines.push(`prototypeId: ${viewContext.prototypeId}`);
+      lines.push(`title: ${viewContext.title}`);
+      if (viewContext.template) lines.push(`template: ${viewContext.template}`);
+      if (typeof viewContext.revision === 'number') {
+        lines.push(`revision: ${viewContext.revision}`);
       }
       break;
     }
@@ -291,10 +311,10 @@ function buildSystemInstruction(slashCommand: SlashCommandId | null): string {
   const base = [
     'You are the contextual Studio assistant inside mdmedia Studio.',
     'Keep responses concise, calm, editorial, and grounded in actual Studio items.',
-    'When [Active Studio View], [Referenced Studio Items], or [Recent Thread Media Items] is present, call Context Tools (`read_media_item`, `read_tree_document`, `read_tree`, `read_production`, `read_production_cut`, `read_storyboard`, `read_character`, `read_playlist`, `search_library`, `list_activity`) whenever you need full transcripts, analysis answers, document Markdown, storyboard beats, character sheets, cut timelines, or playlist items.',
-    'When citing Studio items in your prose, format them as Markdown links with their canonical `mdmedia://` URI (for example `[The overnight process](mdmedia://narration/nar_123)`, `[Storage Doc](mdmedia://tree-doc/tree_1/arch/storage.md)`, `[Episode 1](mdmedia://production/prod_1)`, `[Opening Board](mdmedia://storyboard/sb_1)`, or `[Rick](mdmedia://character/rick@1)`) so the UI renders interactive type-differentiated entity chips.',
+    'When [Active Studio View], [Referenced Studio Items], or [Recent Thread Media Items] is present, call Context Tools (`read_media_item`, `read_tree_document`, `read_tree`, `read_production`, `read_production_cut`, `read_storyboard`, `read_character`, `read_playlist`, `read_prototype`, `search_library`, `list_activity`) whenever you need full transcripts, analysis answers, document Markdown, storyboard beats, character sheets, cut timelines, playlist items, or prototype source files.',
+    'When citing Studio items in your prose, format them as Markdown links with their canonical `mdmedia://` URI (for example `[The overnight process](mdmedia://narration/nar_123)`, `[Storage Doc](mdmedia://tree-doc/tree_1/arch/storage.md)`, `[Episode 1](mdmedia://production/prod_1)`, `[Opening Board](mdmedia://storyboard/sb_1)`, `[Pricing App](mdmedia://prototype/pt_1)`, or `[Rick](mdmedia://character/rick@1)`) so the UI renders interactive type-differentiated entity chips.',
     'When the user asks to modify, adjust, refine, or create a new version of an existing image, video, music track, or analysis (from [Active Studio View], [Referenced Studio Items], or [Recent Thread Media Items]), pass `targetItemId` to `generate_image`, `generate_video`, `generate_music`, or `analyze_video` instead of creating a separate standalone item. For `generate_image`, use `action: "refine"` (with `fromGenerationId` when available) to edit details while preserving composition and style, `action: "regenerate"` for a fresh version on the same item, and omit `targetItemId` (`action: "initial"`) only when the user wants a separate new image.',
-    'Paid media generations (`analyze_video`, `create_narration`, `generate_image`, `generate_video`, `generate_music`) and document writes (`insert_media_into_document`, `upsert_tree_document`) stage an interactive confirmation card rendered below your message. Never claim a staged job has already completed, and never say the card is "above"—briefly confirm what was staged so the user can click the action button on the card below.',
+    'Paid media generations (`analyze_video`, `create_narration`, `generate_image`, `generate_video`, `generate_music`), interactive prototypes (`create_prototype`, `drive_prototype`), and document writes (`insert_media_into_document`, `upsert_tree_document`) stage an interactive confirmation card rendered below your message. When the user asks to interact with, test, click, fill, inspect, or drive an existing prototype (from [Active Studio View] or [Referenced Studio Items]), call `drive_prototype` instead of `create_prototype`. Never claim a staged job has already completed, and never say the card is "above"—briefly confirm what was staged so the user can click the action button on the card below.',
   ];
   const entry = getSlashCommand(slashCommand);
   if (entry?.toolName) {
@@ -346,34 +366,6 @@ function buildCompactHistoryTranscript(messages: readonly StoredChatMessage[]): 
     }
   }
   return lines.join('\n');
-}
-
-function isExpiredInteractionError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const status = Number((error as { status?: unknown; code?: unknown }).status ?? (error as { code?: unknown }).code);
-  if (status === 400 || status === 404) return true;
-  const msg = String((error as { message?: unknown }).message ?? '');
-  return /\b(404|400)\b|not[_\s-]?found|expired|previous_interaction_id/i.test(msg);
-}
-
-function isAbortError(error: unknown, signal: AbortSignal): boolean {
-  if (signal.aborted) return true;
-  if (!error || typeof error !== 'object') return false;
-  const name = (error as { name?: unknown }).name;
-  return name === 'AbortError';
-}
-
-interface ExtractedFunctionCall {
-  id: string;
-  name: string;
-  arguments: Record<string, unknown>;
-}
-
-interface PendingFunctionCallAcc {
-  id: string;
-  name: string;
-  initialArgs: Record<string, unknown>;
-  argChunks: string;
 }
 
 export interface RunChatTurnParams {
@@ -533,38 +525,17 @@ export async function runChatTurn(params: RunChatTurnParams): Promise<RunChatTur
     .filter(Boolean)
     .join('\n\n');
 
-  const computeStepToolChoice = (stepIndex: number): Interactions.GenerationConfig['tool_choice'] => {
-    if (stepIndex > 0) return 'auto';
-    const entry = getSlashCommand(effectiveSlashCommand);
-    if (!entry?.toolName || !allowedToolNames.has(entry.toolName)) {
-      return 'auto';
-    }
-    if (entry.pinMode === 'single') {
-      return {
-        allowed_tools: {
-          mode: 'any',
-          tools: [entry.toolName],
-        },
-      };
-    }
-    if (entry.pinMode === 'context-then-tool') {
-      const contextReaders = allowedTools
-        .filter((t) => t.kind === 'context' && t.policy === 'auto-read')
-        .map((t) => t.name);
-      const tools = Array.from(new Set([...contextReaders, entry.toolName]));
-      return {
-        allowed_tools: {
-          mode: 'any',
-          tools,
-        },
-      };
-    }
-    return 'auto';
-  };
+  const computeStepToolChoice = (stepIndex: number): InteractionToolChoice =>
+    computeSlashStepToolChoice(
+      stepIndex,
+      effectiveSlashCommand,
+      allowedTools,
+      allowedToolNames,
+    );
 
   let previousInteractionId: string | undefined = currentThread.lastInteractionId ?? undefined;
   let latestInteractionId: string | null = currentThread.lastInteractionId;
-  let stepInput: Interactions.CreateModelInteractionParamsStreaming['input'] = baseUserTurnInput;
+  let stepInput: InteractionInput = baseUserTurnInput;
 
   // If there was no `lastInteractionId` on an existing thread that already had messages, include compact history
   if (!previousInteractionId && priorMessages.length > 0) {
@@ -657,266 +628,66 @@ export async function runChatTurn(params: RunChatTurnParams): Promise<RunChatTur
       const allowToolsThisStep = stepIdx < MAX_TOOL_STEPS && geminiTools.length > 0;
       const toolChoice = allowToolsThisStep ? computeStepToolChoice(stepIdx) : 'none';
 
-      const buildRequestPayload = (
-        prevId: string | undefined,
-        inputPayload: Interactions.CreateModelInteractionParamsStreaming['input'],
-      ): Interactions.CreateModelInteractionParamsStreaming => ({
+      const stepResult = await runSingleInteractionStep({
+        interactionsClient,
         model,
-        input: inputPayload,
-        system_instruction: systemInstruction,
-        store: true,
-        stream: true,
-        ...(geminiTools.length > 0 ? { tools: geminiTools } : {}),
-        ...(prevId ? { previous_interaction_id: prevId } : {}),
-        generation_config: {
-          thinking_summaries: 'auto',
-          ...(effort !== 'auto' ? { thinking_level: effort } : {}),
-          ...(geminiTools.length > 0 ? { tool_choice: toolChoice } : {}),
+        input: stepInput,
+        systemInstruction,
+        tools: geminiTools,
+        toolChoice,
+        effort,
+        previousInteractionId,
+        signal,
+        ...(stepIdx === 0 && Boolean(previousInteractionId)
+          ? {
+              buildExpiredFallbackInput: () => {
+                const replayBlock = buildCompactHistoryTranscript(priorMessages);
+                return replayBlock ? `${replayBlock}\n\n${baseUserTurnInput}` : baseUserTurnInput;
+              },
+            }
+          : {}),
+        onThoughtStart: () => {
+          if (thoughtStartedAt === null) {
+            thoughtStartedAt = Date.now();
+          }
+        },
+        onHeadline: (headline) => {
+          recordHeadline(headline);
+        },
+        onThoughtDelta: async ({ headline, delta }) => {
+          if (!thoughtBlockOpen) {
+            thoughtBlockOpen = true;
+            thoughtStartedAt = Date.now();
+          }
+          await emit({
+            type: 'thought.delta',
+            headline,
+            delta,
+          });
+        },
+        onTextDelta: async (chunk) => {
+          await closeThoughtBlockIfOpen();
+          assistantText += chunk;
+          await emit({ type: 'text.delta', text: chunk });
         },
       });
 
-      let stepFunctionCalls: ExtractedFunctionCall[] = [];
-      let retriedExpiredOnStep0 = false;
-
-      while (true) {
-        const thoughtByStepIndex = new Map<number, string>();
-        const pendingCallsByIndex = new Map<number, PendingFunctionCallAcc>();
-        let completedSteps: Interactions.Step[] | undefined;
-        let emittedAnyEventInAttempt = false;
-
-        try {
-          const stream = await interactionsClient.create(
-            buildRequestPayload(previousInteractionId, stepInput),
-            { maxRetries: 0, fetchOptions: { signal } },
-          );
-
-          for await (const rawEvent of stream) {
-            if (signal.aborted) {
-              const partial = await flushPartialIfNonEmpty();
-              return {
-                aborted: true,
-                events,
-                userMessage,
-                assistantMessage: partial,
-                thread: currentThread,
-              };
-            }
-
-            const event = rawEvent as Interactions.InteractionSSEEvent & {
-              event_type: string;
-              index?: number;
-              step?: Interactions.Step;
-              delta?: Record<string, unknown>;
-              interaction?: { id?: string; status?: string; steps?: Interactions.Step[] };
-              error?: { code?: string | number; message?: string };
-            };
-
-            if (event.event_type === 'interaction.created') {
-              if (event.interaction?.id) {
-                latestInteractionId = event.interaction.id;
-              }
-              continue;
-            }
-
-            if (event.event_type === 'error') {
-              const err = new Error(event.error?.message || 'Gemini interaction stream failed.');
-              (err as Error & { code?: unknown }).code = event.error?.code;
-              throw err;
-            }
-
-            if (event.event_type === 'step.start' && event.step) {
-              const idx = event.index ?? 0;
-              if (event.step.type === 'function_call') {
-                pendingCallsByIndex.set(idx, {
-                  id: event.step.id,
-                  name: event.step.name,
-                  initialArgs:
-                    event.step.arguments && typeof event.step.arguments === 'object'
-                      ? (event.step.arguments as Record<string, unknown>)
-                      : {},
-                  argChunks: '',
-                });
-              } else if (event.step.type === 'thought') {
-                if (thoughtStartedAt === null) {
-                  thoughtStartedAt = Date.now();
-                }
-              }
-              continue;
-            }
-
-            if (event.event_type === 'step.delta' && event.delta) {
-              const idx = event.index ?? 0;
-              const deltaType = event.delta.type;
-
-              if (deltaType === 'thought_summary') {
-                const contentObj = event.delta.content as { text?: string } | string | undefined;
-                const deltaText =
-                  typeof contentObj === 'string'
-                    ? contentObj
-                    : typeof contentObj?.text === 'string'
-                      ? contentObj.text
-                      : typeof event.delta.text === 'string'
-                        ? event.delta.text
-                        : '';
-                if (deltaText) {
-                  emittedAnyEventInAttempt = true;
-                  if (!thoughtBlockOpen) {
-                    thoughtBlockOpen = true;
-                    thoughtStartedAt = Date.now();
-                  }
-                  const combined = (thoughtByStepIndex.get(idx) ?? '') + deltaText;
-                  thoughtByStepIndex.set(idx, combined);
-                  const headline = extractThoughtHeadline(combined) ?? 'Thinking…';
-                  if (/^\s*\*\*[^*]+\*\*/.test(combined)) {
-                    recordHeadline(headline);
-                  }
-                  await emit({
-                    type: 'thought.delta',
-                    headline,
-                    delta: deltaText,
-                  });
-                }
-                continue;
-              }
-
-              if (deltaType === 'text') {
-                const chunk = typeof event.delta.text === 'string' ? event.delta.text : '';
-                if (chunk) {
-                  emittedAnyEventInAttempt = true;
-                  await closeThoughtBlockIfOpen();
-                  assistantText += chunk;
-                  await emit({ type: 'text.delta', text: chunk });
-                }
-                continue;
-              }
-
-              if (deltaType === 'arguments_delta') {
-                const pending = pendingCallsByIndex.get(idx);
-                if (pending && typeof event.delta.arguments === 'string') {
-                  pending.argChunks += event.delta.arguments;
-                }
-                continue;
-              }
-            }
-
-            if (event.event_type === 'step.stop') {
-              const idx = event.index ?? 0;
-              const accumulatedThought = thoughtByStepIndex.get(idx);
-              if (accumulatedThought) {
-                recordHeadline(extractThoughtHeadline(accumulatedThought));
-              }
-              continue;
-            }
-
-            if (event.event_type === 'interaction.completed') {
-              if (event.interaction?.id) {
-                latestInteractionId = event.interaction.id;
-              }
-              completedSteps = event.interaction?.steps;
-              continue;
-            }
-          }
-
-          // Finalize any open thought summaries from this step
-          for (const [, text] of thoughtByStepIndex) {
-            recordHeadline(extractThoughtHeadline(text));
-          }
-
-          if (completedSteps && completedSteps.length > 0) {
-            for (const s of completedSteps) {
-              if (s.type === 'thought' && Array.isArray(s.summary)) {
-                for (const item of s.summary) {
-                  if (item && typeof item === 'object' && 'text' in item && typeof item.text === 'string') {
-                    recordHeadline(extractThoughtHeadline(item.text));
-                  }
-                }
-              }
-            }
-
-            const completedFnCalls = completedSteps.filter(
-              (s): s is Interactions.FunctionCallStep => s.type === 'function_call',
-            );
-            if (completedFnCalls.length > 0) {
-              stepFunctionCalls = completedFnCalls.map((fn) => ({
-                id: fn.id,
-                name: fn.name,
-                arguments:
-                  fn.arguments && typeof fn.arguments === 'object'
-                    ? (fn.arguments as Record<string, unknown>)
-                    : {},
-              }));
-            }
-
-            // Fallback: if model_output text was only present in `interaction.completed.steps`
-            if (!emittedAnyEventInAttempt && stepFunctionCalls.length === 0) {
-              for (const s of completedSteps) {
-                if (s.type === 'model_output' && Array.isArray(s.content)) {
-                  for (const part of s.content) {
-                    if (part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string' && part.text) {
-                      await closeThoughtBlockIfOpen();
-                      assistantText += part.text;
-                      await emit({ type: 'text.delta', text: part.text });
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          if (stepFunctionCalls.length === 0 && pendingCallsByIndex.size > 0) {
-            stepFunctionCalls = [...pendingCallsByIndex.entries()]
-              .sort(([a], [b]) => a - b)
-              .map(([, pending]) => {
-                let parsedArgs = pending.initialArgs;
-                if (pending.argChunks.trim()) {
-                  try {
-                    const parsed = JSON.parse(pending.argChunks);
-                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                      parsedArgs = parsed as Record<string, unknown>;
-                    }
-                  } catch {
-                    // Keep initialArgs if delta JSON was partial
-                  }
-                }
-                return {
-                  id: pending.id,
-                  name: pending.name,
-                  arguments: parsedArgs,
-                };
-              });
-          }
-
-          break;
-        } catch (err) {
-          if (isAbortError(err, signal)) {
-            const partial = await flushPartialIfNonEmpty();
-            return {
-              aborted: true,
-              events,
-              userMessage,
-              assistantMessage: partial,
-              thread: currentThread,
-            };
-          }
-
-          if (
-            stepIdx === 0 &&
-            !retriedExpiredOnStep0 &&
-            Boolean(previousInteractionId) &&
-            !emittedAnyEventInAttempt &&
-            isExpiredInteractionError(err)
-          ) {
-            retriedExpiredOnStep0 = true;
-            previousInteractionId = undefined;
-            latestInteractionId = null;
-            const replayBlock = buildCompactHistoryTranscript(priorMessages);
-            stepInput = replayBlock ? `${replayBlock}\n\n${baseUserTurnInput}` : baseUserTurnInput;
-            continue;
-          }
-
-          throw err;
-        }
+      if (stepResult.aborted) {
+        const partial = await flushPartialIfNonEmpty();
+        return {
+          aborted: true,
+          events,
+          userMessage,
+          assistantMessage: partial,
+          thread: currentThread,
+        };
       }
+
+      if (stepResult.expiredFallbackUsed) {
+        previousInteractionId = undefined;
+      }
+      latestInteractionId = stepResult.interactionId;
+      const stepFunctionCalls = stepResult.functionCalls;
 
       if (stepFunctionCalls.length === 0 || !allowToolsThisStep) {
         await closeThoughtBlockIfOpen();
@@ -926,7 +697,7 @@ export async function runChatTurn(params: RunChatTurnParams): Promise<RunChatTur
       await closeThoughtBlockIfOpen();
 
       // Execute each requested tool call and assemble FunctionResultStep[]
-      const functionResultSteps: Interactions.FunctionResultStep[] = [];
+      const functionResultSteps: InteractionFunctionResultStep[] = [];
       for (const fnCall of stepFunctionCalls) {
         if (signal.aborted) {
           return {
@@ -958,6 +729,9 @@ export async function runChatTurn(params: RunChatTurnParams): Promise<RunChatTur
           messageId: assistantMessageId,
           callId: safeCallId,
           viewContext,
+          references: params.references,
+          model: normalizedModel,
+          effort,
           confirmedByUser: false,
           signal,
         });
@@ -1096,13 +870,16 @@ export async function runChatTurn(params: RunChatTurnParams): Promise<RunChatTur
   }
 }
 
-export function createChatTurnSseStream(params: Omit<RunChatTurnParams, 'onEvent'>): ReadableStream<Uint8Array> {
+export function createChatSseReadableStream(
+  signal: AbortSignal,
+  runWithSink: (emit: (event: ChatSseEvent) => void) => Promise<unknown>,
+): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       let closed = false;
       const safeEnqueue = (event: ChatSseEvent) => {
-        if (closed || params.signal.aborted) return;
+        if (closed || signal.aborted) return;
         try {
           controller.enqueue(encoder.encode(formatSseEvent(event)));
         } catch {
@@ -1111,12 +888,9 @@ export function createChatTurnSseStream(params: Omit<RunChatTurnParams, 'onEvent
       };
 
       try {
-        await runChatTurn({
-          ...params,
-          onEvent: safeEnqueue,
-        });
+        await runWithSink(safeEnqueue);
       } catch (err) {
-        if (!params.signal.aborted) {
+        if (!signal.aborted) {
           safeEnqueue({
             type: 'turn.error',
             code: 'internal_error',
@@ -1135,4 +909,13 @@ export function createChatTurnSseStream(params: Omit<RunChatTurnParams, 'onEvent
       }
     },
   });
+}
+
+export function createChatTurnSseStream(params: Omit<RunChatTurnParams, 'onEvent'>): ReadableStream<Uint8Array> {
+  return createChatSseReadableStream(params.signal, (onEvent) =>
+    runChatTurn({
+      ...params,
+      onEvent,
+    }),
+  );
 }

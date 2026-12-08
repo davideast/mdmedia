@@ -9,6 +9,7 @@ import React, {
   useState,
 } from "react";
 import {
+  Blocks,
   Check,
   ChevronDown,
   Clock,
@@ -23,8 +24,8 @@ import {
 } from "lucide-react";
 import { cn } from "cn";
 import type { HeaderActions } from "@/components/shell/header-action";
+import { usePrototypeChatMeta } from "@/components/shell/prototype-chat-slot";
 import { WorkbenchPanel } from "@/components/shell/workbench-panel";
-import { useOptionalWorkspace } from "@/components/shell/workspace-provider";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -40,7 +41,9 @@ import { tokenizeUserTextWithReferences } from "@/lib/chat/references";
 import {
   orderChatResultParts,
   type ActiveViewContext,
+  type CardActionDescriptor,
   type ChatResultPart,
+  type ConfirmStagedActionOverrides,
   type SlashCommandId,
 } from "@/lib/chat/types";
 import { ChatActionCard } from "./chat-action-card";
@@ -118,14 +121,23 @@ function formatRelativeTime(timestampMs: number): string {
   return `${days}d`;
 }
 
-function ResultPartList({
+export function ChatResultPartList({
   parts,
   onOpenRoute,
   onSeekTimestamp,
+  onConfirmAction,
+  onCancelAction,
+  onRunClientAction,
 }: {
   parts: readonly ChatResultPart[];
   onOpenRoute: (href: string) => void;
-  onSeekTimestamp: (seconds: number) => void;
+  onSeekTimestamp?: (seconds: number) => void;
+  onConfirmAction?: (
+    callId: string,
+    overrides?: ConfirmStagedActionOverrides,
+  ) => Promise<void> | void;
+  onCancelAction?: (callId: string) => Promise<void> | void;
+  onRunClientAction?: (descriptor: CardActionDescriptor) => void;
 }): React.JSX.Element | null {
   if (parts.length === 0) return null;
 
@@ -149,7 +161,15 @@ function ResultPartList({
           );
         }
         if (part.kind === "action-card") {
-          return <ChatActionCard key={`card_${part.callId}`} part={part} />;
+          return (
+            <ChatActionCard
+              key={`card_${part.callId}`}
+              part={part}
+              onConfirmAction={onConfirmAction}
+              onCancelAction={onCancelAction}
+              onRunClientAction={onRunClientAction}
+            />
+          );
         }
         return (
           <div
@@ -163,7 +183,7 @@ function ResultPartList({
                     key={`${item.label}_${itemIdx}`}
                     type="button"
                     data-seek-seconds={item.seconds}
-                    onClick={() => onSeekTimestamp(item.seconds!)}
+                    onClick={() => onSeekTimestamp?.(item.seconds!)}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-[var(--surface-inset)] px-2 py-1 font-mono text-xs text-foreground transition-colors hover:bg-[var(--surface-subtle)]"
                   >
                     <Clock size={11} className="shrink-0 text-ink-muted" />
@@ -195,7 +215,7 @@ function ResultPartList({
 
 const ACTION_ICON_LEFT_INSET_PX = 6;
 
-function AssistantMessageTextBlock({
+export function ChatAssistantMessageTextBlock({
   messageId,
   text,
   isCopied,
@@ -213,8 +233,8 @@ function AssistantMessageTextBlock({
   narration: ChatMarkdownProps["narration"];
   onCopy: (messageId: string, text: string) => void;
   onToggleNarrate: (messageId: string, text: string) => void;
-  onOpenRoute: (href: string) => void;
-  onSeekTimestamp: (seconds: number) => void;
+  onOpenRoute?: (href: string) => void;
+  onSeekTimestamp?: (seconds: number) => void;
 }): React.JSX.Element {
   const markdownWrapRef = useRef<HTMLDivElement | null>(null);
   const [actionOffsetPx, setActionOffsetPx] = useState<number>(
@@ -313,7 +333,7 @@ export function ChatPanel({
   hasInspector = false,
 }: ChatPanelProps): React.JSX.Element {
   const chat = useChat();
-  const workspace = useOptionalWorkspace();
+  const protoChat = usePrototypeChatMeta();
   const activeView = useActiveChatViewContext();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
@@ -346,18 +366,9 @@ export function ChatPanel({
   const handleOpenRoute = useCallback(
     (href: string) => {
       if (!href) return;
-      if (workspace) {
-        const tab = workspace.store.visit(href);
-        if (tab) {
-          workspace.openView(tab);
-          return;
-        }
-      }
-      if (typeof window !== "undefined") {
-        window.location.assign(href);
-      }
+      chat.navigateInStudio(href);
     },
-    [workspace],
+    [chat],
   );
 
   const handleSeekTimestamp = useCallback((seconds: number) => {
@@ -419,6 +430,20 @@ export function ChatPanel({
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-64">
+        {protoChat.active ? (
+          <>
+            <DropdownMenuItem
+              data-testid="chat-switcher-return-prototype"
+              onSelect={() => protoChat.setPanelView("prototype")}
+            >
+              <Blocks size={14} className="shrink-0" />
+              <span className="truncate text-xs font-medium">
+                {`${protoChat.title || "Prototype"} (Prototype chat)`}
+              </span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
         <DropdownMenuItem onSelect={() => chat.startNewThread()}>
           <Plus size={14} />
           <span>New chat</span>
@@ -486,6 +511,25 @@ export function ChatPanel({
       className="bg-[var(--surface-page)]"
     >
       <div className="flex h-full min-h-0 flex-col bg-[var(--surface-page)]">
+        {protoChat.active ? (
+          <div
+            data-testid="prototype-peek-banner"
+            className="flex items-center justify-between gap-2 border-b border-border bg-[var(--surface-inset)] px-3 py-2 text-xs"
+          >
+            <span className="truncate text-ink-muted">Viewing Studio thread</span>
+            <button
+              type="button"
+              data-testid="prototype-peek-return"
+              onClick={() => protoChat.setPanelView("prototype")}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border bg-[var(--surface-card)] px-2 py-1 font-medium text-foreground transition-colors hover:bg-[var(--surface-subtle)]"
+            >
+              <Blocks size={11} className="shrink-0" />
+              <span className="max-w-[160px] truncate">
+                {`Switch back to ${protoChat.title || "Prototype"}`}
+              </span>
+            </button>
+          </div>
+        ) : null}
         <div
           ref={scrollContainerRef}
           onScroll={(event) => {
@@ -620,7 +664,7 @@ export function ChatPanel({
                 ) : null}
 
                 {hasAssistantText ? (
-                  <AssistantMessageTextBlock
+                  <ChatAssistantMessageTextBlock
                     messageId={message.id}
                     text={message.text}
                     isCopied={isCopied}
@@ -637,7 +681,7 @@ export function ChatPanel({
                 ) : null}
 
                 {orderedParts.length > 0 ? (
-                  <ResultPartList
+                  <ChatResultPartList
                     parts={orderedParts}
                     onOpenRoute={handleOpenRoute}
                     onSeekTimestamp={handleSeekTimestamp}
@@ -678,7 +722,7 @@ export function ChatPanel({
                   chat.streamingText,
                 );
                 return liveParts.length > 0 ? (
-                  <ResultPartList
+                  <ChatResultPartList
                     parts={liveParts}
                     onOpenRoute={handleOpenRoute}
                     onSeekTimestamp={handleSeekTimestamp}

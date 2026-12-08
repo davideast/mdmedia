@@ -9,6 +9,9 @@ export interface ChatThoughtDisclosureProps {
   headline: string | null;
   steps: readonly string[];
   durationMs?: number | null;
+  fullText?: string | null;
+  expandableWhileStreaming?: boolean;
+  elapsedSeconds?: number | null;
 }
 
 export function ChatThoughtDisclosure({
@@ -16,17 +19,22 @@ export function ChatThoughtDisclosure({
   headline,
   steps,
   durationMs = null,
+  fullText = null,
+  expandableWhileStreaming = false,
+  elapsedSeconds = null,
 }: ChatThoughtDisclosureProps): JSX.Element | null {
   const [expanded, setExpanded] = useState(false);
 
-  const hasThoughtContent = Boolean(headline) || steps.length > 0;
+  const normalizedFullText = fullText?.trim() || "";
+  const hasThoughtContent =
+    Boolean(headline) || steps.length > 0 || normalizedFullText.length > 0;
   const isCompleted = !streaming || durationMs !== null;
 
   if (!hasThoughtContent && (durationMs === null || durationMs === undefined)) {
     return null;
   }
 
-  if (!isCompleted) {
+  if (!isCompleted && !expandableWhileStreaming) {
     const activeLine = headline || steps[steps.length - 1] || "";
     if (!activeLine) return null;
     return (
@@ -38,18 +46,29 @@ export function ChatThoughtDisclosure({
     );
   }
 
-  const label =
-    durationMs !== null && durationMs >= 1000
+  const activeLine = headline || steps[steps.length - 1] || "";
+  const streamingPrefix =
+    elapsedSeconds !== null && elapsedSeconds > 0
+      ? `Thinking · ${elapsedSeconds}s`
+      : "Thinking";
+  const label = !isCompleted
+    ? activeLine
+      ? `${streamingPrefix} — ${activeLine}`
+      : `${streamingPrefix}…`
+    : durationMs !== null && durationMs >= 1000
       ? `Thought for ${Math.max(1, Math.round(durationMs / 1000))}s`
-      : `Thought · ${steps.length} step${steps.length === 1 ? "" : "s"}`;
+      : `Thought · ${Math.max(1, steps.length)} step${steps.length === 1 ? "" : "s"}`;
+
+  const canRenderDetails = normalizedFullText.length > 0 || steps.length > 0;
 
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       <button
         type="button"
+        data-testid={expandableWhileStreaming ? "prototype-thought-toggle" : undefined}
         aria-expanded={expanded}
         onClick={() => setExpanded((prev) => !prev)}
-        className="inline-flex h-6 w-fit cursor-pointer items-center gap-1.5 text-xs text-ink-faint transition-colors hover:text-ink-muted"
+        className="inline-flex h-6 max-w-full w-fit cursor-pointer items-center gap-1.5 text-xs text-ink-faint transition-colors hover:text-ink-muted"
       >
         <ChevronRight
           size={13}
@@ -58,16 +77,27 @@ export function ChatThoughtDisclosure({
             expanded && "rotate-90",
           )}
         />
-        <span>{label}</span>
+        <span className="truncate">{label}</span>
       </button>
-      {expanded && steps.length > 0 ? (
-        <div className="flex flex-col gap-1.5 border-l border-border px-3 py-1.5">
-          {steps.map((step, index) => (
-            <p key={index} className="t-meta min-w-0 break-words text-ink-muted">
-              {step}
+      {expanded && canRenderDetails ? (
+        normalizedFullText.length > 0 ? (
+          <div
+            data-testid="prototype-thought-content"
+            className="max-h-60 overflow-y-auto border-l border-border px-3 py-1.5"
+          >
+            <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-ink-muted">
+              {normalizedFullText}
             </p>
-          ))}
-        </div>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-1.5 border-l border-border px-3 py-1.5">
+            {steps.map((step, index) => (
+              <p key={index} className="t-meta min-w-0 break-words text-ink-muted">
+                {step}
+              </p>
+            ))}
+          </div>
+        )
       ) : null}
     </div>
   );

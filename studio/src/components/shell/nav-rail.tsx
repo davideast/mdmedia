@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useTheme } from "next-themes";
 import {
+  Blocks,
   Clapperboard,
   LayoutGrid,
   FileText,
@@ -48,6 +49,7 @@ const NAV: readonly NavItem[] = [
   { href: "/library", label: "Library", icon: Library, prefix: "/narration" },
   { href: "/storyboards", label: "Storyboards", icon: LayoutGrid },
   { href: "/productions", label: "Productions", icon: Clapperboard },
+  { href: "/prototypes", label: "Prototypes", icon: Blocks },
   { href: "/playlists", label: "Playlists", icon: ListMusic },
   { href: "/trees", label: "Trees", icon: FolderTree },
   { href: "/downloads", label: "Downloads", icon: Download },

@@ -1,5 +1,6 @@
 import type { MediaType } from './media-types';
 import { productionRoute } from './productions';
+import { prototypeRoute } from './prototype';
 import { storyboardRoute } from './storyboard';
 import { treeNodeWorkspaceId, workspaceRoute, type WorkspaceSnapshot } from './workspace';
 
@@ -19,6 +20,11 @@ export function workspaceItems(state: WorkspaceSnapshot): WorkItem[] {
     const storyboard = storyboardRoute(view.key);
     if (storyboard) {
       items.set(view.key, { key: view.key, href: view.href, title: view.title, detail: 'Storyboard', search: `${view.title} Storyboard ${storyboard}`, pinned: view.pinned === true, visitedAt: view.visitedAt ?? 0, viewId: view.id });
+      continue;
+    }
+    const prototype = prototypeRoute(view.key);
+    if (prototype) {
+      items.set(view.key, { key: view.key, href: view.href, title: view.title, detail: 'Prototype', search: `${view.title} Prototype ${prototype}`, pinned: view.pinned === true, visitedAt: view.visitedAt ?? 0, viewId: view.id });
       continue;
     }
     const production = productionRoute(view.key);
@@ -76,7 +82,7 @@ export function workspaceItems(state: WorkspaceSnapshot): WorkItem[] {
 
 export function isWorkRoute(href: string): boolean {
   const route = workspaceRoute(href);
-  return !!route && (!!route.draftId || route.key.startsWith('/narration/') || route.key.startsWith('/image/') || route.key.startsWith('/video/') || route.key.startsWith('/music/') || route.key.startsWith('/analysis/') || route.key.startsWith('/playlists:') || productionRoute(route.key) !== null || storyboardRoute(route.key) !== null || route.key.startsWith('/trees/'));
+  return !!route && (!!route.draftId || route.key.startsWith('/narration/') || route.key.startsWith('/image/') || route.key.startsWith('/video/') || route.key.startsWith('/music/') || route.key.startsWith('/analysis/') || route.key.startsWith('/playlists:') || productionRoute(route.key) !== null || storyboardRoute(route.key) !== null || prototypeRoute(route.key) !== null || route.key.startsWith('/trees/'));
 }
 
 export function matchesWork(text: string, query: string): boolean {

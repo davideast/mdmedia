@@ -32,7 +32,6 @@ const mono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "mdmedia studio",
   description: "Turn writing into narration you can read along with.",
-  manifest: "/manifest.webmanifest",
   icons: {
     icon: [
       {
@@ -50,6 +49,10 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       suppressHydrationWarning
       className={`${display.variable} ${sans.variable} ${mono.variable} h-full antialiased`}
     >
+      <head>
+        {/* Include credentials so authenticating reverse proxies do not redirect-block the manifest via CORS. */}
+        <link rel="manifest" href="/manifest.webmanifest" crossOrigin="use-credentials" />
+      </head>
       <body className="min-h-full flex flex-col">
         <OfflineServiceWorker />
         <ThemeProvider

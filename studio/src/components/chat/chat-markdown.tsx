@@ -165,7 +165,7 @@ export type InlineChatSegment =
     };
 
 const INLINE_REF_PATTERN =
-  /(mdmedia:\/\/[a-zA-Z-]+\/[A-Za-z0-9._@/%-]+)|((?<![A-Za-z0-9_:/])\/(?:trees|analysis|video|image|music|narration|library|studio|queue|playlists|storyboards|productions|drafts|pinned|recent|settings)(?:\/[A-Za-z0-9._~:/?#[\]@!$&'*+,;=%-]*)?)/g;
+  /(mdmedia:\/\/[a-zA-Z-]+\/[A-Za-z0-9._@/%-]+)|((?<![A-Za-z0-9_:/])\/(?:trees|analysis|video|image|music|narration|library|studio|queue|playlists|storyboards|productions|prototypes|drafts|pinned|recent|settings)(?:\/[A-Za-z0-9._~:/?#[\]@!$&'*+,;=%-]*)?)/g;
 
 function stripTrailingSentencePunctuation(token: string): {
   clean: string;

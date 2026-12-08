@@ -26,6 +26,7 @@ import {
   formatActiveViewPillLabel,
   isChatEffortLevel,
   isChatModelName,
+  parseSseChunkBuffer,
   type ActiveViewContext,
   type ActionCardState,
   type CardActionDescriptor,
@@ -98,6 +99,9 @@ export interface ChatContextValue extends ChatShellController {
     callId: string,
     overrides?: ConfirmStagedActionOverrides,
   ) => Promise<void>;
+  cancelCardAction: (callId: string) => Promise<void>;
+  executeClientAction: (action: ClientActionPayload) => void;
+  navigateInStudio: (href: string) => void;
   runCardClientAction: (descriptor: CardActionDescriptor) => void;
   stageDocInsertFromEmbed: (params: {
     mediaType: ChatMediaType;
@@ -125,41 +129,13 @@ function computeViewPrimaryKey(ctx: ActiveViewContext | null): string {
       return `cut:${ctx.productionId}:${ctx.cutId}`;
     case "storyboard":
       return `storyboard:${ctx.storyboardId}`;
+    case "prototype":
+      return `prototype:${ctx.prototypeId}`;
     case "playlist":
     case "library":
     case "activity":
       return `${ctx.surface}:${ctx.route}`;
   }
-}
-
-function parseSseFrames(buffer: string): {
-  frames: Array<{ event: string; data: string }>;
-  remainder: string;
-} {
-  const normalized = buffer.replace(/\r\n/g, "\n");
-  const blocks = normalized.split("\n\n");
-  const remainder = blocks.pop() ?? "";
-  const frames: Array<{ event: string; data: string }> = [];
-
-  for (const block of blocks) {
-    const trimmed = block.trim();
-    if (!trimmed) continue;
-    let eventName = "message";
-    const dataLines: string[] = [];
-    for (const line of trimmed.split("\n")) {
-      if (line.startsWith(":")) continue;
-      if (line.startsWith("event:")) {
-        eventName = line.slice("event:".length).trim();
-      } else if (line.startsWith("data:")) {
-        dataLines.push(line.slice("data:".length).trimStart());
-      }
-    }
-    if (dataLines.length > 0) {
-      frames.push({ event: eventName, data: dataLines.join("\n") });
-    }
-  }
-
-  return { frames, remainder };
 }
 
 function deriveDraftIdFromHref(href: string): string {
@@ -417,6 +393,14 @@ export function ChatProvider({
   const navigateInStudio = useCallback(
     (href: string) => {
       if (!href) return;
+      if (
+        href.startsWith("/prototypes/") &&
+        typeof window !== "undefined" &&
+        !window.crossOriginIsolated
+      ) {
+        window.location.assign(href);
+        return;
+      }
       if (workspace) {
         const tab = workspace.store.visit(href);
         if (tab) {
@@ -616,9 +600,10 @@ export function ChatProvider({
   // Lazy hydrate stored active thread messages when Chat opens.
   useEffect(() => {
     if (!chatOpen && rightMode !== "chat") return;
+    if (!activeThreadId) return;
     if (initialStoredThreadLoadedRef.current) return;
     initialStoredThreadLoadedRef.current = true;
-    if (activeThreadId && messages.length === 0 && !streaming) {
+    if (messages.length === 0 && !streaming) {
       void selectThread(activeThreadId);
     }
   }, [chatOpen, rightMode, activeThreadId, messages.length, streaming, selectThread]);
@@ -928,7 +913,7 @@ export function ChatProvider({
             const { value, done } = await reader.read();
             if (done) break;
             sseBuffer += decoder.decode(value, { stream: true });
-            const { frames, remainder } = parseSseFrames(sseBuffer);
+            const { frames, remainder } = parseSseChunkBuffer(sseBuffer);
             sseBuffer = remainder;
             for (const frame of frames) {
               handleEvent(frame.event, frame.data);
@@ -936,7 +921,7 @@ export function ChatProvider({
           }
           sseBuffer += decoder.decode();
           if (sseBuffer.trim()) {
-            const { frames } = parseSseFrames(`${sseBuffer}\n\n`);
+            const { frames } = parseSseChunkBuffer(`${sseBuffer}\n\n`);
             for (const frame of frames) {
               handleEvent(frame.event, frame.data);
             }
@@ -1058,8 +1043,25 @@ export function ChatProvider({
             },
       );
 
+      const nextRoute = returnedCard?.targetRoute ?? res.targetRoute ?? null;
       if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent(STUDIO_MUTATION_EVENT));
+        window.dispatchEvent(
+          new CustomEvent(STUDIO_MUTATION_EVENT, {
+            detail: {
+              toolName: returnedCard?.toolName ?? null,
+              itemId: returnedCard?.itemId ?? res.itemId ?? null,
+              targetRoute: nextRoute,
+            },
+          }),
+        );
+      }
+
+      if (
+        (returnedCard?.toolName === "create_prototype" ||
+          returnedCard?.toolName === "drive_prototype") &&
+        nextRoute
+      ) {
+        navigateInStudio(nextRoute);
       }
     } catch (err) {
       const message =
@@ -1067,6 +1069,51 @@ export function ChatProvider({
       applyUpdate((card) => ({
         ...card,
         state: "failed",
+        errorMessage: message,
+      }));
+    }
+  }, [navigateInStudio]);
+
+  const cancelCardAction = useCallback(async (callId: string) => {
+    const applyUpdate = (
+      updater: (
+        card: Extract<ChatResultPart, { kind: "action-card" }>,
+      ) => Extract<ChatResultPart, { kind: "action-card" }>,
+    ) => {
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.resultParts
+            ? {
+                ...msg,
+                resultParts: updateActionCardInParts(msg.resultParts, callId, updater),
+              }
+            : msg,
+        ),
+      );
+      setStreamingParts((prev) => updateActionCardInParts(prev, callId, updater) ?? prev);
+    };
+
+    try {
+      const res = await studioJson<{
+        card?: Extract<ChatResultPart, { kind: "action-card" }> | null;
+      }>(`/api/v1/chat/actions/${encodeURIComponent(callId)}/cancel`, {
+        method: "POST",
+      });
+      const returnedCard = res.card;
+      applyUpdate((card) =>
+        returnedCard ?? {
+          ...card,
+          state: "canceled",
+          progressMessage: null,
+          errorMessage: null,
+          cardActions: [],
+        },
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Could not cancel staged action.";
+      applyUpdate((card) => ({
+        ...card,
         errorMessage: message,
       }));
     }
@@ -1103,6 +1150,7 @@ export function ChatProvider({
     (descriptor: CardActionDescriptor) => {
       switch (descriptor.kind) {
         case "confirm":
+        case "cancel":
           break;
         case "edit-in-studio":
           applyDraftPatchToWorkspace(
@@ -1167,6 +1215,9 @@ export function ChatProvider({
       sendMessage,
       cancelStream,
       confirmCardAction,
+      cancelCardAction,
+      executeClientAction,
+      navigateInStudio,
       runCardClientAction,
       stageDocInsertFromEmbed,
     }),
@@ -1205,6 +1256,9 @@ export function ChatProvider({
       sendMessage,
       cancelStream,
       confirmCardAction,
+      cancelCardAction,
+      executeClientAction,
+      navigateInStudio,
       runCardClientAction,
       stageDocInsertFromEmbed,
     ],

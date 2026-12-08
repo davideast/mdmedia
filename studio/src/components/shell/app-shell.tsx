@@ -12,6 +12,8 @@ import {
 import { AudioPlayerBar } from "@/components/reader/audio-player-bar";
 import { useOptionalChat, type ChatShellAdapter } from "@/components/chat/chat-provider";
 import { InspectorProvider, useHasInspector } from "@/components/shell/inspector-slot";
+import { PrototypeChatProvider } from "@/components/shell/prototype-chat-slot";
+import { prototypeRoute } from "@/lib/prototype";
 import { storyboardRoute } from "@/lib/storyboard";
 import { ContextPanel } from "@/components/shell/context-panel";
 import { useNarration } from "@/components/shell/narration-provider";
@@ -72,7 +74,13 @@ function useResponsiveBreakpoints() {
  * snap into their 56px docked rail once resized down past their threshold.
  */
 export function AppShell(props: { children: ReactNode; context?: ReactNode }) {
-  return <InspectorProvider><AppShellContent {...props} /></InspectorProvider>;
+  return (
+    <InspectorProvider>
+      <PrototypeChatProvider>
+        <AppShellContent {...props} />
+      </PrototypeChatProvider>
+    </InspectorProvider>
+  );
 }
 
 function AppShellContent({
@@ -115,6 +123,7 @@ function AppShellContent({
   });
   const breakpoints = useResponsiveBreakpoints();
   const hasInspector = useHasInspector();
+  const activePrototypeId = prototypeRoute(pathname);
   const hasContext =
     pathname === "/studio" ||
     pathname.startsWith("/studio/") ||
@@ -125,12 +134,15 @@ function AppShellContent({
     pathname.startsWith("/image/") ||
     pathname.startsWith("/music/") ||
     storyboardRoute(pathname) !== null ||
+    activePrototypeId !== null ||
     hasInspector;
   const chat = useOptionalChat();
   const chatOpen = chat?.chatOpen ?? false;
   const showRightColumn = hasContext || chatOpen;
   const [docked, setDocked] = useState(false);
   const [contextDocked, setContextDocked] = useState(false);
+  const [navSnapResetSeq, setNavSnapResetSeq] = useState(0);
+  const [contextSnapResetSeq, setContextSnapResetSeq] = useState(0);
   const [navSheetOpen, setNavSheetOpen] = useState(false);
   const [contextSheetOpen, setContextSheetOpen] = useState(false);
   const groupRef = useGroupRef();
@@ -246,6 +258,17 @@ function AppShellContent({
     };
     return registerShellAdapter(adapter);
   }, [registerShellAdapter, setRightDocked]);
+
+  const openChatOnPrototypeEntry = chat?.openChat;
+  const setRightModeOnPrototypeEntry = chat?.setRightMode;
+  useEffect(() => {
+    if (!activePrototypeId || typeof window === "undefined") return;
+    if (window.innerWidth >= 1024) {
+      openChatOnPrototypeEntry?.({ focusComposer: false });
+    } else {
+      setRightModeOnPrototypeEntry?.("chat");
+    }
+  }, [activePrototypeId, openChatOnPrototypeEntry, setRightModeOnPrototypeEntry]);
 
   const toggleDock = useCallback(() => {
     setDocked((previous) => {
@@ -448,9 +471,7 @@ function AppShellContent({
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="flex min-h-0 min-w-0 flex-1">
-        {showLeftResizable || showRightResizable ? (
           <ResizablePanelGroup
-            key={`layout-${showLeftResizable ? "L" : "l"}-${showRightResizable ? "R" : "r"}`}
             groupRef={groupRef}
             orientation="horizontal"
             className="min-w-0 flex-1"
@@ -458,7 +479,7 @@ function AppShellContent({
             {showLeftResizable ? (
               <>
                 <ResizablePanel
-                  id={NAV}
+                  id={`${NAV}-${navSnapResetSeq}`}
                   defaultSize="248px"
                   minSize="120px"
                   maxSize="340px"
@@ -470,6 +491,7 @@ function AppShellContent({
                       panelSize.inPixels <= LEFT_DOCK_THRESHOLD_PX
                     ) {
                       isResizingRef.current = false;
+                      setNavSnapResetSeq((seq) => seq + 1);
                       setLeftDocked(true);
                     }
                   }}
@@ -502,7 +524,7 @@ function AppShellContent({
                 </ResizableHandle>
 
                 <ResizablePanel
-                  id={CONTEXT}
+                  id={`${CONTEXT}-${contextSnapResetSeq}`}
                   defaultSize="28%"
                   minSize="140px"
                   maxSize="44%"
@@ -513,6 +535,7 @@ function AppShellContent({
                       panelSize.inPixels <= RIGHT_DOCK_THRESHOLD_PX
                     ) {
                       isResizingRef.current = false;
+                      setContextSnapResetSeq((seq) => seq + 1);
                       if (hasContext) {
                         setRightDocked(true);
                       } else {
@@ -528,9 +551,6 @@ function AppShellContent({
               </>
             ) : null}
           </ResizablePanelGroup>
-        ) : (
-          mainContent
-        )}
 
         {hasContext && contextDocked && !breakpoints.isTablet && !breakpoints.isMobile ? (
           <div

@@ -3,8 +3,8 @@
 How local development works in this app, what is broken upstream, and what was
 worked around to get it running.
 
-- Pyric version: **`@pyric/cli` 0.1.0-alpha.24** (conformance-tested against Firebase 12.13.0)
-- Installed from a **local checkout**, not npm: `/Users/deast/repos/davideast/pyric`
+- Pyric version: **`@pyric/cli` `exp` (`0.1.0-alpha.34`)** (conformance-tested against Firebase 12.19.0)
+- Installed from **npm (`exp` dist-tag)**: `@pyric/cli`, `pyric`, `pyric-admin`, `create-pyric`
 - App: Next.js 16.3.5, App Router, Turbopack, npm
 
 ---
@@ -63,20 +63,16 @@ Run `npm run rules:build` before deploying.
 >
 > Firestore rules hot-reload on save. **Storage rules do not** — restart the host.
 
-### Reinstalling Pyric after pulling the checkout
+### Updating Pyric to the latest `exp` release on npm
 
 ```sh
+bun update pyric
 cd studio
-bash /Users/deast/repos/davideast/pyric/.agents/skills/pyric-node-host/scripts/pack-local.sh \
-  ~/repos/davideast/pyric .pyric-local
-npm install --save-dev ./.pyric-local/pyric-*.tgz ./.pyric-local/create-pyric-*.tgz
+npm install --save-dev @pyric/cli@exp create-pyric@exp pyric@exp pyric-admin@exp
 npx --no-install pyric --version
 ```
 
-All four tarballs must be installed in **one** command — `@pyric/cli` depends on
-the other three at a version that only exists in these tarballs. Requires `bun`
-and `npm` on PATH and Node ≥ 22.15. `.pyric-local/` and `.pyric/` are gitignored;
-do not commit the `file:` dependency lines.
+All four Studio packages track the `exp` dist-tag on npm together, and `npm install` runs `scripts/patch-pyric-bridge-port.js` automatically via `postinstall`. `.pyric-local/` and `.pyric/` remain gitignored for optional local-tarball testing.
 
 ---
 
@@ -469,12 +465,11 @@ empty module) so the specifier stays resolvable and production ships no Pyric co
 ### 4.4 Local Pyric patches (`scripts/patch-pyric-bridge-port.js`)
 
 [`scripts/patch-pyric-bridge-port.js`](scripts/patch-pyric-bridge-port.js) runs at `postinstall` and patches:
-1. `bridge-url.js` to preserve the bridge port `3473` under Next.js port `3000`.
-2. `cli/serve.js` to pass `--allowed-host` to the hosted namespace routes, so Tailscale requests with an Origin header reach `/__pyric/diagnostics`.
+1. `bridge-url.js` to preserve the bridge port `3473` under Next.js port `3000` and support `NEXT_PUBLIC_PYRIC_BRIDGE_PORT` on remote dev origins.
+2. `cli/serve.js` to pass `--allowed-host` and `boundHost` to the hosted namespace routes, so Tailscale and proxied dev requests with an Origin header reach `/__pyric/diagnostics`.
 3. `serve/worker/protocol/storage.js` to raise `MAX_STORAGE_OP_BYTES` from 8 MiB to **512 MiB**.
 4. `bridge/protocol.js` to raise `MAX_BRIDGE_FRAME_BYTES` and `MAX_QUEUED_OPERATION_BYTES` from 12/24 MiB to **768 MiB**.
-5. `pyric-admin/dist/storage/index.js` to raise `MAX_REMOTE_STORAGE_OP_BYTES` from 8 MiB to **512 MiB**.
-6. `bridge/server/socket-message.js` to raise the socket output backlog cap from 24 MiB to **768 MiB**.
+5. `serve/server.js` to accept proxied dev-port origins whose hostname passes `isAllowedHost`.
 
 ---
 

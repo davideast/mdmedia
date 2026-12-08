@@ -22,6 +22,8 @@ import type { MediaSummary, MediaType } from '../media-types';
 import { listPlaylists, type PlaylistSummary } from '../playlists-server';
 import { listProductions } from '../productions-server';
 import type { ProductionSummary } from '../productions';
+import type { PrototypeSummary } from '../prototype';
+import { listPrototypes } from '../prototype-server';
 import { listStoryboards } from '../storyboard-server';
 import type { StoryboardSummary } from '../storyboard';
 import type { TreeDetail, TreeSummary } from '../tree-types';
@@ -34,6 +36,7 @@ import {
   referenceKindLabel,
   routeForEntityReference,
 } from './references';
+import { hasConfiguredFirestoreEnv } from './tools/action-tools';
 import {
   formatClockSeconds,
   type ChatEntityReference,
@@ -64,6 +67,7 @@ export interface ReferenceSearchDeps {
     origin: string,
   ) => Promise<CharacterVersionResource>;
   listPlaylists: (uid: string) => Promise<PlaylistSummary[]>;
+  listPrototypes: (uid: string) => Promise<{ prototypes: PrototypeSummary[] }>;
 }
 
 function defaultDeps(): ReferenceSearchDeps {
@@ -80,6 +84,8 @@ function defaultDeps(): ReferenceSearchDeps {
     getCharacterVersion: (uid, idOrSlug, version, origin) =>
       getCharacterVersion(uid, idOrSlug, version, origin),
     listPlaylists: (uid) => listPlaylists(uid),
+    listPrototypes: (uid) =>
+      hasConfiguredFirestoreEnv() ? listPrototypes(uid) : Promise.resolve({ prototypes: [] }),
   };
 }
 
@@ -472,6 +478,34 @@ export async function searchChatReferences(
             metaLabel: clock ? `${countPart} · ${clock}` : countPart,
             href: routeForEntityReference('playlist', pl.id),
             updatedAt: pl.updatedAt || pl.createdAt || 0,
+          };
+        });
+      })(),
+    );
+  }
+
+  // 7. Prototypes (`prototype`)
+  if (hasScope(caller, 'prototypes:read') && shouldIncludeKind('prototype')) {
+    tasks.push(
+      (async () => {
+        const { prototypes } = await deps.listPrototypes(caller.uid);
+        return prototypes.map((pt) => {
+          const templateLabel =
+            pt.template === 'node-sqlite' ? 'Node + SQLite' : 'Vite + React';
+          const subtitle = pt.lastPrompt?.trim()
+            ? pt.lastPrompt.trim().length > 72
+              ? `${pt.lastPrompt.trim().slice(0, 71).trimEnd()}…`
+              : pt.lastPrompt.trim()
+            : templateLabel;
+          return {
+            uri: formatChatEntityUri({ kind: 'prototype', id: pt.id }),
+            kind: 'prototype' as const,
+            id: pt.id,
+            title: pt.title || 'Untitled prototype',
+            subtitle,
+            metaLabel: `${pt.fileCount} file${pt.fileCount === 1 ? '' : 's'}`,
+            href: routeForEntityReference('prototype', pt.id),
+            updatedAt: pt.updatedAt || 0,
           };
         });
       })(),

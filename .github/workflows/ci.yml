@@ -39,8 +39,8 @@ jobs:
       - name: Build Package (dist/)
         run: bun run build
 
-      - name: Run Unit Test Suite (bun test)
-        run: bun test
+      - name: Run Unit Test Suite (bun run test)
+        run: bun run test
 
       - name: Run Complete Verification & Packaging Sandbox Harness
         run: bun run verify
@@ -59,13 +59,12 @@ jobs:
           bun install --frozen-lockfile
           bun run build
           npm pack --ignore-scripts
-      - name: Prepare pinned Pyric archives and install Studio
-        run: |
-          mkdir -p studio/.pyric-local
-          npm pack @pyric/cli@0.1.0-alpha.24 pyric@0.1.0-alpha.24 pyric-admin@0.1.0-alpha.24 create-pyric@0.1.0-alpha.24 --pack-destination studio/.pyric-local --ignore-scripts
-          npm --prefix studio install --no-audit --no-fund
+      - name: Install Studio dependencies
+        run: npm --prefix studio install --no-audit --no-fund
       - name: Check hosted connection readiness
         run: bun test test/studio/hosted-connection-check.test.ts
+      - name: Run Studio unit and runtime tests
+        run: bun test test/studio
       - name: Check Studio types and structural-rule fixtures
         working-directory: studio
         run: |

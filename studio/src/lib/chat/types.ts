@@ -101,15 +101,41 @@ export function isChatEffortLevel(value: unknown): value is ChatEffortLevel {
   return typeof value === 'string' && (CHAT_EFFORT_LEVELS as readonly string[]).includes(value);
 }
 
+export function isEffortSupportedForModel(
+  model: string | null | undefined,
+  effort: ChatEffortLevel,
+): boolean {
+  if (effort === 'minimal') {
+    return model === 'gemini-3.5-flash-lite';
+  }
+  return true;
+}
+
+/**
+ * Clamps effort levels unsupported by specific models (`gemini-4-argon` and
+ * `gemini-3.8-flash` reject `THINKING_LEVEL_MINIMAL` with HTTP 400 and use
+ * `low` as their minimum explicit thinking level).
+ */
+export function normalizeEffortForModel(
+  model: string | null | undefined,
+  effort: ChatEffortLevel,
+): ChatEffortLevel {
+  if (!isEffortSupportedForModel(model, effort)) {
+    return 'low';
+  }
+  return effort;
+}
+
 export function formatChatSelectorLabel(
   model: ChatModelName,
   effort: ChatEffortLevel,
 ): string {
+  const effectiveEffort = normalizeEffortForModel(model, effort);
   const modelOpt = CHAT_MODEL_OPTIONS.find((m) => m.value === model);
   const base = modelOpt?.shortLabel ?? model;
-  if (effort === 'auto') return base;
-  const effortOpt = CHAT_EFFORT_OPTIONS.find((e) => e.value === effort);
-  return `${base} · ${effortOpt?.label ?? effort}`;
+  if (effectiveEffort === 'auto') return base;
+  const effortOpt = CHAT_EFFORT_OPTIONS.find((e) => e.value === effectiveEffort);
+  return `${base} · ${effortOpt?.label ?? effectiveEffort}`;
 }
 
 export type ChatMediaType = 'narration' | 'video' | 'image' | 'music' | 'sfx' | 'analysis';
@@ -128,6 +154,7 @@ export const CHAT_REFERENCE_KINDS = [
   'storyboard',
   'character',
   'playlist',
+  'prototype',
 ] as const;
 
 export type ChatReferenceKind = (typeof CHAT_REFERENCE_KINDS)[number];
@@ -180,6 +207,8 @@ export type SlashCommandId =
   | 'video'
   | 'music'
   | 'doc'
+  | 'prototype'
+  | 'drive'
   | 'find'
   | 'context'
   | 'open'
@@ -253,6 +282,14 @@ export type ActiveViewContext =
       storyboardId: string;
       title: string;
       selectedShotIndex?: number | null;
+    }
+  | {
+      surface: 'prototype';
+      route: string;
+      prototypeId: string;
+      title: string;
+      template?: string | null;
+      revision?: number | null;
     }
   | {
       surface: 'library' | 'activity' | 'playlist';
@@ -347,6 +384,8 @@ export function formatActiveViewPillLabel(ctx: ActiveViewContext | null): string
       }
       return parts.join(' · ');
     }
+    case 'prototype':
+      return `Prototype · ${truncateMiddle(ctx.title || 'Untitled', 26)}`;
     case 'playlist':
       return ctx.title ? `Playlist · ${truncateMiddle(ctx.title, 28)}` : 'Playlist';
     case 'library':
@@ -361,6 +400,10 @@ export type CardActionDescriptor =
       kind: 'confirm';
       label: string;
       primary?: boolean;
+    }
+  | {
+      kind: 'cancel';
+      label: string;
     }
   | {
       kind: 'edit-in-studio';
@@ -481,6 +524,7 @@ export interface StoredChatMessage {
 export interface ChatStagedAction {
   callId: string;
   threadId: string;
+  prototypeId?: string | null;
   messageId: string;
   ownerUid: string;
   toolName: string;
@@ -583,4 +627,34 @@ export interface ChatShellController {
   closeChat: () => void;
   toggleChat: () => void;
   setRightMode: (mode: RightColumnMode) => void;
+}
+
+export function parseSseChunkBuffer(buffer: string): {
+  frames: Array<{ event: string; data: string }>;
+  remainder: string;
+} {
+  const normalized = buffer.replace(/\r\n/g, '\n');
+  const blocks = normalized.split('\n\n');
+  const remainder = blocks.pop() ?? '';
+  const frames: Array<{ event: string; data: string }> = [];
+
+  for (const block of blocks) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of trimmed.split('\n')) {
+      if (line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice('event:'.length).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice('data:'.length).trimStart());
+      }
+    }
+    if (dataLines.length > 0) {
+      frames.push({ event: eventName, data: dataLines.join('\n') });
+    }
+  }
+
+  return { frames, remainder };
 }

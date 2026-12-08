@@ -52,9 +52,9 @@ afterEach(() => {
   setChatMediaReaderDepsForTests(null);
 });
 
-describe("Universal mdmedia:// URI grammar across all 13 entity kinds", () => {
-  it("round-trips every entity kind losslessly including nested tree-doc paths, cuts, and character versions", () => {
-    expect(CHAT_REFERENCE_KINDS.length).toBe(13);
+describe("Universal mdmedia:// URI grammar across all 14 entity kinds", () => {
+  it("round-trips every entity kind losslessly including nested tree-doc paths, cuts, prototypes, and character versions", () => {
+    expect(CHAT_REFERENCE_KINDS.length).toBe(14);
 
     const samples = [
       { kind: "narration" as const, id: "nar_01", subId: undefined },
@@ -74,6 +74,7 @@ describe("Universal mdmedia:// URI grammar across all 13 entity kinds", () => {
       { kind: "storyboard" as const, id: "sb_teaser", subId: undefined },
       { kind: "character" as const, id: "rick", subId: "2" },
       { kind: "playlist" as const, id: "pl_morning", subId: undefined },
+      { kind: "prototype" as const, id: "pt_kanban", subId: undefined },
     ];
 
     for (const sample of samples) {

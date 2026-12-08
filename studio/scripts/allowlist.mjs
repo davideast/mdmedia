@@ -451,7 +451,8 @@ export async function openBackend(options) {
     options.projectId ||
     process.env.FIREBASE_PROJECT_ID ||
     process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ||
-    'mdmedia-studio';
+    readFirebaseRcProject() ||
+    DEFAULT_PROD_PROJECT_ID;
 
   const { discoverServe } = await import(
     '../node_modules/@pyric/cli/dist/serve/discovery.js'
