@@ -2,6 +2,9 @@ import { apiError, authorize, readJsonObject } from '@/lib/api-auth';
 import { getPrototype, noStore, prototypeApi, PrototypeError } from '@/lib/prototype-server';
 import {
   PROTOTYPE_RPC_BUILTIN_LIST,
+  PROTOTYPE_RPC_DEFAULT_QUEUE_TTL_MS,
+  PROTOTYPE_RPC_MAX_QUEUE_TTL_SECONDS,
+  PROTOTYPE_RPC_MIN_QUEUE_TTL_SECONDS,
   PrototypeRpcValidationError,
   isValidRpcMethodName,
   validateRpcParams,
@@ -17,7 +20,7 @@ export const runtime = 'nodejs';
 
 type Context = { params: Promise<{ id: string }> };
 
-const CALL_BODY_ALLOWED_KEYS = new Set(['method', 'params']);
+const CALL_BODY_ALLOWED_KEYS = new Set(['method', 'params', 'wait', 'ttlSeconds']);
 
 function decodePrototypeId(raw: string): string {
   try {
@@ -48,6 +51,8 @@ function mapCallErrorOutcome(errorCode: string | null | undefined, errorMessage:
       return apiError(422, 'rpc_result_too_large', message, noStore);
     case 'rpc_invalid_result':
       return apiError(422, 'rpc_invalid_result', message, noStore);
+    case 'rpc_tab_lost':
+      return apiError(502, 'rpc_tab_lost', message, noStore);
     default:
       return apiError(422, 'rpc_handler_error', message, noStore);
   }
@@ -116,9 +121,37 @@ export const POST = (request: Request, context: Context) =>
       return apiError(
         400,
         'invalid_rpc_request',
-        `Unsupported field(s): ${extraKeys.join(', ')}. Allowed fields are method and params.`,
+        `Unsupported field(s): ${extraKeys.join(', ')}. Allowed fields are method, params, wait, and ttlSeconds.`,
         noStore,
       );
+    }
+
+    if (body.wait !== undefined && typeof body.wait !== 'boolean') {
+      return apiError(
+        400,
+        'invalid_rpc_request',
+        '`wait` must be true or false.',
+        noStore,
+      );
+    }
+    const shouldWait = body.wait !== false;
+
+    let ttlMs = PROTOTYPE_RPC_DEFAULT_QUEUE_TTL_MS;
+    if (body.ttlSeconds !== undefined) {
+      if (
+        typeof body.ttlSeconds !== 'number' ||
+        !Number.isFinite(body.ttlSeconds) ||
+        body.ttlSeconds < PROTOTYPE_RPC_MIN_QUEUE_TTL_SECONDS ||
+        body.ttlSeconds > PROTOTYPE_RPC_MAX_QUEUE_TTL_SECONDS
+      ) {
+        return apiError(
+          400,
+          'invalid_rpc_request',
+          `ttlSeconds must be a finite number between ${PROTOTYPE_RPC_MIN_QUEUE_TTL_SECONDS} and ${PROTOTYPE_RPC_MAX_QUEUE_TTL_SECONDS}.`,
+          noStore,
+        );
+      }
+      ttlMs = Math.round(body.ttlSeconds * 1_000);
     }
 
     const rawMethod = typeof body.method === 'string' ? body.method.trim() : '';
@@ -133,20 +166,33 @@ export const POST = (request: Request, context: Context) =>
 
     const store = getPrototypeRpcStore();
     try {
-      const session = await store.getActiveSession(caller.uid, prototypeId);
-      if (!session) {
+      const [session, manifest] = await Promise.all([
+        store.getActiveSession(caller.uid, prototypeId),
+        store.getMethodManifest(caller.uid, prototypeId),
+      ]);
+
+      const isBuiltinList = rawMethod === PROTOTYPE_RPC_BUILTIN_LIST;
+      const knownMethods =
+        session && session.methods.length > 0
+          ? session.methods
+          : manifest
+            ? manifest.methods
+            : session
+              ? session.methods
+              : null;
+
+      if (!isBuiltinList && knownMethods === null) {
         return apiError(
           409,
-          'prototype_offline',
-          'This prototype is offline. Open it in a Studio browser tab to accept RPC calls.',
+          'rpc_methods_unknown',
+          'This prototype has no saved RPC method list yet. Open it in a Studio browser tab once so its methods can be recorded.',
           noStore,
         );
       }
 
-      const isBuiltinList = rawMethod === PROTOTYPE_RPC_BUILTIN_LIST;
       const descriptor = isBuiltinList
         ? undefined
-        : session.methods.find((entry) => entry.name === rawMethod);
+        : knownMethods!.find((entry) => entry.name === rawMethod);
 
       if (!isBuiltinList && !descriptor) {
         return apiError(
@@ -158,46 +204,67 @@ export const POST = (request: Request, context: Context) =>
       }
 
       const validatedParams = validateRpcParams(descriptor?.params, body.params);
-      const timeoutMs = getPrototypeRpcCallTimeoutMs();
       const call = await store.createCall(
         caller.uid,
         prototypeId,
         rawMethod,
         validatedParams,
-        timeoutMs,
+        ttlMs,
+      );
+      const callLocation = `/api/v1/prototypes/${encodeURIComponent(prototypeId)}/rpc/calls/${encodeURIComponent(call.id)}`;
+
+      if (!session || !shouldWait) {
+        return Response.json(
+          {
+            callId: call.id,
+            method: call.method,
+            status: 'queued',
+            createdAt: call.createdAt,
+            expiresAt: call.expiresAt,
+          },
+          { status: 202, headers: { ...noStore, Location: callLocation } },
+        );
+      }
+
+      const waitMs = Math.min(getPrototypeRpcCallTimeoutMs(), ttlMs);
+      const outcome = await store.waitForCallOutcome(
+        caller.uid,
+        prototypeId,
+        call.id,
+        waitMs,
+        request.signal,
       );
 
-      try {
-        const outcome = await store.waitForCallOutcome(
-          caller.uid,
-          prototypeId,
-          call.id,
-          timeoutMs,
-          request.signal,
-        );
-
-        if (request.signal.aborted) {
-          return apiError(499, 'rpc_aborted', 'RPC call was aborted by the caller.', noStore);
-        }
-
-        if (!outcome) {
-          return apiError(
-            504,
-            'rpc_timeout',
-            `Prototype did not respond to "${rawMethod}" within ${Math.max(1, Math.round(timeoutMs / 1000))} seconds.`,
-            noStore,
-          );
-        }
-
-        if (outcome.status === 'error') {
-          return mapCallErrorOutcome(outcome.errorCode, outcome.errorMessage);
-        }
-
-        const safeResult = validateRpcResult(outcome.result);
-        return Response.json({ result: safeResult }, { status: 200, headers: noStore });
-      } finally {
-        await store.deleteCall(caller.uid, prototypeId, call.id).catch(() => {});
+      if (request.signal.aborted) {
+        return apiError(499, 'rpc_aborted', 'RPC call was aborted by the caller.', noStore);
       }
+
+      if (!outcome) {
+        return Response.json(
+          {
+            callId: call.id,
+            method: call.method,
+            status: 'running',
+            createdAt: call.createdAt,
+            expiresAt: call.expiresAt,
+          },
+          { status: 202, headers: { ...noStore, Location: callLocation } },
+        );
+      }
+
+      if (outcome.status === 'expired') {
+        return apiError(410, 'rpc_call_expired', 'This RPC call expired before a tab finished it.', noStore);
+      }
+
+      if (outcome.status === 'error') {
+        return mapCallErrorOutcome(outcome.errorCode, outcome.errorMessage);
+      }
+
+      const safeResult = validateRpcResult(outcome.result);
+      return Response.json(
+        { result: safeResult, callId: call.id },
+        { status: 200, headers: noStore },
+      );
     } catch (error) {
       const mapped = handleRpcError(error);
       if (mapped) return mapped;

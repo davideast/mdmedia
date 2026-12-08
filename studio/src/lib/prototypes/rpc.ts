@@ -22,11 +22,34 @@ export const PROTOTYPE_RPC_SESSION_TTL_MS = 30_000;
 /** Interval at which an open Studio prototype tab refreshes its RPC heartbeat. */
 export const PROTOTYPE_RPC_HEARTBEAT_INTERVAL_MS = 10_000;
 
-/** Maximum time `POST /api/v1/prototypes/[id]/rpc` waits for a claimed call result. */
+/** Maximum time `POST /api/v1/prototypes/[id]/rpc` waits for an inline reply before returning `202`. */
 export const PROTOTYPE_RPC_CALL_TIMEOUT_MS = 20_000;
 
 /** Default guest bridge invocation timeout slightly below the server's 20s wait window. */
 export const PROTOTYPE_RPC_BRIDGE_TIMEOUT_MS = 18_000;
+
+/** Default queued call lifetime (`ttlSeconds`: 24 hours). */
+export const PROTOTYPE_RPC_DEFAULT_QUEUE_TTL_SECONDS = 24 * 60 * 60;
+export const PROTOTYPE_RPC_DEFAULT_QUEUE_TTL_MS =
+  PROTOTYPE_RPC_DEFAULT_QUEUE_TTL_SECONDS * 1_000;
+export const PROTOTYPE_RPC_MIN_QUEUE_TTL_SECONDS = 1;
+export const PROTOTYPE_RPC_MAX_QUEUE_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+/** How long finished (`completed`, `error`, `expired`) call records are retained (24 hours). */
+export const PROTOTYPE_RPC_RESULT_RETENTION_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * Lease duration for a claimed call (60 seconds). If a tab dies before posting
+ * a result within the lease, the call transitions to `error` (`rpc_tab_lost`)
+ * for at-most-once delivery and is NOT re-queued.
+ */
+export const PROTOTYPE_RPC_CLAIM_LEASE_MS = 60_000;
+
+/** Maximum unfinished (`pending` + `claimed`) calls queued per prototype. */
+export const MAX_PROTOTYPE_RPC_QUEUED_CALLS = 100;
+
+/** Maximum long-poll duration accepted by `GET /rpc/calls/[callId]?wait=`. */
+export const MAX_PROTOTYPE_RPC_POLL_WAIT_SECONDS = 20;
 
 export const PROTOTYPE_RPC_METHOD_NAME_RE = /^[A-Za-z][A-Za-z0-9._-]{0,63}$/;
 
@@ -65,7 +88,12 @@ export interface PrototypeRpcMethodDescriptor {
   params: PrototypeRpcParamsSchema;
 }
 
-export type PrototypeRpcCallStatus = 'pending' | 'claimed' | 'completed' | 'error';
+export type PrototypeRpcCallStatus =
+  | 'pending'
+  | 'claimed'
+  | 'completed'
+  | 'error'
+  | 'expired';
 
 export interface PrototypeRpcSessionRecord {
   prototypeId: string;
@@ -93,11 +121,13 @@ export interface PrototypeRpcCallRecord {
   status: PrototypeRpcCallStatus;
   claimedBy: string | null;
   claimedAt: number | null;
+  leaseExpiresAt?: number | null;
   result?: unknown;
   errorCode?: string | null;
   errorMessage?: string | null;
   createdAt: number;
   updatedAt: number;
+  completedAt?: number | null;
   expiresAt: number;
 }
 

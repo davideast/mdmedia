@@ -79,6 +79,8 @@ export const POST = (request: Request, context: Context) =>
             method: outcome.call.method,
             params: outcome.call.params,
             claimedBy: outcome.call.claimedBy,
+            claimedAt: outcome.call.claimedAt,
+            leaseExpiresAt: outcome.call.leaseExpiresAt ?? null,
             expiresAt: outcome.call.expiresAt,
           },
         },

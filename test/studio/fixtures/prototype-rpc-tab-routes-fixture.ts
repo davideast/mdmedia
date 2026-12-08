@@ -502,13 +502,29 @@ const fsWinner = fsClaim1.claimed ? 'fs_tab_1' : 'fs_tab_2';
 await fsStore.completeCall('owner', proto.id, fsCall.id, {
   ok: true,
   tabId: fsWinner,
-  result: { total: 10 },
+  result: { total: 10, matrix: [[1, 2], [3, 4]] },
 });
 const fsWait = await fsStore.waitForCallOutcome('owner', proto.id, fsCall.id, 100);
 assert.equal(fsWait?.status, 'completed');
-assert.deepEqual(fsWait?.result, { total: 10 });
+assert.deepEqual(fsWait?.result, { total: 10, matrix: [[1, 2], [3, 4]] });
 await fsStore.deleteCall('owner', proto.id, fsCall.id);
 assert.equal(await fsStore.getCall('owner', proto.id, fsCall.id), null);
+
+// Verify Firestore claim lease transitions stale claimed call to error (rpc_tab_lost)
+let fsClock = 500_000;
+const fsLeaseStore = new FirestorePrototypeRpcStore({
+  claimLeaseMs: 60_000,
+  now: () => fsClock,
+});
+const lostCall = await fsLeaseStore.createCall('owner', proto.id, 'getTotals', {}, 300_000);
+const lostClaim = await fsLeaseStore.claimCall('owner', proto.id, lostCall.id, 'fs_dead');
+assert.equal(lostClaim.claimed, true);
+fsClock += 60_001;
+const inspected = await fsLeaseStore.getCall('owner', proto.id, lostCall.id);
+assert.equal(inspected?.status, 'error');
+assert.equal(inspected?.errorCode, 'rpc_tab_lost');
+await fsLeaseStore.removeCall('owner', proto.id, lostCall.id);
+assert.equal(await fsLeaseStore.getCall('owner', proto.id, lostCall.id), null);
 
 setPrototypeRpcCallTimeoutMsForTests(null);
 setPrototypeRpcStoreForTests(null);
