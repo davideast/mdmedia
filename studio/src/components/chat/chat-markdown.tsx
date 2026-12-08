@@ -1142,6 +1142,8 @@ export interface ChatMarkdownProps {
   onOpenRoute?: ((href: string) => void) | null;
   narration?: ChatMarkdownNarrationState | null;
   className?: string;
+  /** Keep single line breaks as typed, for text a person wrote. */
+  preserveLineBreaks?: boolean;
 }
 
 export function ChatMarkdown({
@@ -1150,15 +1152,16 @@ export function ChatMarkdown({
   onOpenRoute,
   narration,
   className,
+  preserveLineBreaks = false,
 }: ChatMarkdownProps): JSX.Element | null {
   const tokens = useMemo(() => {
     if (!markdown.trim()) return null;
     try {
-      return lexer(markdown, { gfm: true });
+      return lexer(markdown, { gfm: true, breaks: preserveLineBreaks });
     } catch {
       return null;
     }
-  }, [markdown]);
+  }, [markdown, preserveLineBreaks]);
 
   const narrationEnabled = Boolean(
     narration && (narration.active || narration.words.length > 0),

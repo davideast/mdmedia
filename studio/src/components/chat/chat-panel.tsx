@@ -10,14 +10,10 @@ import React, {
 } from "react";
 import {
   Blocks,
-  Check,
   ChevronDown,
   Clock,
-  Copy,
   FileText,
   PanelRightClose,
-  Pause,
-  Play,
   Plus,
   SlidersHorizontal,
   Trash2,
@@ -37,7 +33,6 @@ import {
   seekActiveChatSurface,
   useActiveChatViewContext,
 } from "@/lib/chat-context-bridge";
-import { tokenizeUserTextWithReferences } from "@/lib/chat/references";
 import {
   orderChatResultParts,
   type ActiveViewContext,
@@ -47,7 +42,7 @@ import {
   type SlashCommandId,
 } from "@/lib/chat/types";
 import { ChatActionCard } from "./chat-action-card";
-import { ChatReferenceChip } from "./chat-reference-chip";
+import { ChatMessageActionButtons, ChatUserMessage } from "./chat-user-message";
 import { ChatRoutingNote } from "./chat-routing-note";
 import { ChatComposer } from "./chat-composer";
 import {
@@ -288,34 +283,14 @@ export function ChatAssistantMessageTextBlock({
         style={{ transform: `translateX(${actionOffsetPx}px)` }}
         className="flex w-fit items-center gap-1"
       >
-        <button
-          type="button"
-          data-chat-action="copy"
-          aria-label={isCopied ? "Copied message" : "Copy message"}
-          title={isCopied ? "Copied" : "Copy message"}
-          onClick={() => onCopy(messageId, text)}
-          className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-[var(--surface-inset)] hover:text-foreground"
-        >
-          {isCopied ? (
-            <Check size={13} className="text-foreground" />
-          ) : (
-            <Copy size={13} />
-          )}
-        </button>
-        <button
-          type="button"
-          data-chat-action="narrate"
-          aria-label={isNarrating ? "Pause narration" : "Narrate message"}
-          aria-pressed={isNarrating}
-          title={isNarrating ? "Pause narration" : "Play narration"}
-          onClick={() => onToggleNarrate(messageId, text)}
-          className={cn(
-            "inline-flex size-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--surface-inset)] hover:text-foreground",
-            isNarrating ? "text-foreground" : "text-ink-muted",
-          )}
-        >
-          {isNarrating ? <Pause size={13} /> : <Play size={13} />}
-        </button>
+        <ChatMessageActionButtons
+          messageId={messageId}
+          text={text}
+          isCopied={isCopied}
+          isNarrating={isNarrating}
+          onCopy={onCopy}
+          onToggleNarrate={onToggleNarrate}
+        />
       </div>
     </div>
   );
@@ -578,10 +553,6 @@ export function ChatPanel({
 
           {chat.messages.map((message) => {
             if (message.role === "user") {
-              const tokenizedUser = tokenizeUserTextWithReferences(
-                message.text,
-                message.references,
-              );
               return (
                 <div
                   key={message.id}
@@ -603,41 +574,21 @@ export function ChatPanel({
                     )
                   ) : null}
 
-                  <div className="flex max-w-[88%] flex-col gap-1.5 rounded-2xl bg-[var(--surface-inset)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground">
-                    {tokenizedUser.unmatchedReferences.length > 0 ? (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {tokenizedUser.unmatchedReferences.map((ref) => (
-                          <ChatReferenceChip
-                            key={`${message.id}_extra_${ref.uri}`}
-                            reference={ref}
-                            onOpenRoute={handleOpenRoute}
-                          />
-                        ))}
-                      </div>
-                    ) : null}
-                    {message.slashCommand || tokenizedUser.segments.length > 0 ? (
-                      <div className="flex flex-wrap items-baseline gap-1.5 break-words">
-                        {message.slashCommand ? (
-                          <span className="t-mono inline-flex items-center rounded border border-border bg-[var(--surface-card)] px-1.5 py-0.5 text-xs text-foreground">
-                            {`/${message.slashCommand}`}
-                          </span>
-                        ) : null}
-                        {tokenizedUser.segments.map((seg, segIdx) =>
-                          seg.kind === "reference" ? (
-                            <ChatReferenceChip
-                              key={`${message.id}_ref_${segIdx}_${seg.reference.uri}`}
-                              reference={seg.reference}
-                              onOpenRoute={handleOpenRoute}
-                            />
-                          ) : (
-                            <span key={`${message.id}_txt_${segIdx}`}>
-                              {seg.text}
-                            </span>
-                          ),
-                        )}
-                      </div>
-                    ) : null}
-                  </div>
+                  <ChatUserMessage
+                    messageKey={message.id}
+                    text={message.text}
+                    references={message.references}
+                    slashCommand={message.slashCommand}
+                    onOpenRoute={handleOpenRoute}
+                    bubbleClassName="py-2.5"
+                    actions={{
+                      messageId: message.id,
+                      isCopied: copiedMessageId === message.id,
+                      isNarrating: messageNarration.isMessagePlaying(message.id),
+                      onCopy: handleCopyMessage,
+                      onToggleNarrate: messageNarration.toggleMessage,
+                    }}
+                  />
                 </div>
               );
             }

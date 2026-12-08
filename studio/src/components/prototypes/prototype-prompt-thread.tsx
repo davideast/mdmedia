@@ -32,12 +32,12 @@ import { ChatReferenceChip } from '@/components/chat/chat-reference-chip';
 import { ChatReferencePopover } from '@/components/chat/chat-reference-popover';
 import { ChatSlashPopover } from '@/components/chat/chat-slash-popover';
 import { AutoModelNote } from '@/components/chat/chat-routing-note';
+import { ChatUserMessage } from '@/components/chat/chat-user-message';
 import { ChatThoughtDisclosure } from '@/components/chat/chat-thought-disclosure';
 import { useOptionalChat } from '@/components/chat/chat-provider';
 import { useChatMessageNarration } from '@/components/chat/use-chat-message-narration';
 import { useStudioReferencePicker } from '@/components/chat/use-studio-reference-picker';
 import { usePrototypeChatMeta } from '@/components/shell/prototype-chat-slot';
-import { tokenizeUserTextWithReferences } from '@/lib/chat/references';
 import {
   extractLeadingPrototypeSlashCommand,
   filterPrototypeSlashCommands,
@@ -398,59 +398,6 @@ function ToolActivityList({
           </div>
         );
       })}
-    </div>
-  );
-}
-
-function PrototypeUserBubble({
-  turnKey,
-  text,
-  references,
-  slashCommand,
-  onOpenRoute,
-}: {
-  turnKey: string;
-  text: string;
-  references?: readonly ChatEntityReference[];
-  slashCommand?: SlashCommandId | null;
-  onOpenRoute?: (href: string) => void;
-}): JSX.Element {
-  const tokenizedUser = tokenizeUserTextWithReferences(text, references);
-
-  return (
-    <div className="flex max-w-[88%] flex-col gap-1.5 self-end rounded-2xl bg-[var(--surface-inset)] px-3.5 py-2 text-[13.5px] leading-relaxed text-foreground">
-      {tokenizedUser.unmatchedReferences.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {tokenizedUser.unmatchedReferences.map((ref) => (
-            <ChatReferenceChip
-              key={`${turnKey}_extra_${ref.uri}`}
-              reference={ref}
-              onOpenRoute={onOpenRoute}
-            />
-          ))}
-        </div>
-      ) : null}
-
-      {slashCommand || tokenizedUser.segments.length > 0 ? (
-        <div className="flex flex-wrap items-baseline gap-1.5 whitespace-pre-wrap [overflow-wrap:anywhere]">
-          {slashCommand ? (
-            <span className="t-mono inline-flex items-center rounded border border-border bg-[var(--surface-card)] px-1.5 py-0.5 text-xs text-foreground">
-              {`/${slashCommand}`}
-            </span>
-          ) : null}
-          {tokenizedUser.segments.map((seg, segIdx) =>
-            seg.kind === 'reference' ? (
-              <ChatReferenceChip
-                key={`${turnKey}_ref_${segIdx}_${seg.reference.uri}`}
-                reference={seg.reference}
-                onOpenRoute={onOpenRoute}
-              />
-            ) : (
-              <span key={`${turnKey}_txt_${segIdx}`}>{seg.text}</span>
-            ),
-          )}
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -851,12 +798,19 @@ export function PrototypePromptThread({
 
               return (
                 <article key={turn.id} className="flex min-w-0 flex-col gap-2.5">
-                  <PrototypeUserBubble
-                    turnKey={turn.id}
+                  <ChatUserMessage
+                    messageKey={turn.id}
                     text={turn.userPrompt}
                     references={turn.references}
                     slashCommand={turn.slashCommand}
                     onOpenRoute={onOpenRoute}
+                    actions={{
+                      messageId: `${turn.id}:user`,
+                      isCopied: copiedTurnId === `${turn.id}:user`,
+                      isNarrating: messageNarration.isMessagePlaying(`${turn.id}:user`),
+                      onCopy: handleCopyMessage,
+                      onToggleNarrate: messageNarration.toggleMessage,
+                    }}
                   />
 
                   {streamingThisTurn && activeRun ? (
@@ -961,8 +915,8 @@ export function PrototypePromptThread({
 
             {standaloneActiveRun ? (
               <article className="flex min-w-0 flex-col gap-2.5">
-                <PrototypeUserBubble
-                  turnKey="active_run"
+                <ChatUserMessage
+                  messageKey="active_run"
                   text={standaloneActiveRun.userPrompt}
                   references={standaloneActiveRun.references}
                   slashCommand={standaloneActiveRun.slashCommand}
@@ -982,9 +936,7 @@ export function PrototypePromptThread({
 
             {queuedPrompt && !isRunning ? (
               <article className="flex min-w-0 flex-col gap-2">
-                <div className="self-end rounded-2xl bg-[var(--surface-inset)] px-3.5 py-2 text-[13.5px] leading-relaxed text-foreground">
-                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{queuedPrompt}</p>
-                </div>
+                <ChatUserMessage messageKey="queued" text={queuedPrompt} onOpenRoute={onOpenRoute} />
                 <p className="text-xs text-ink-faint">
                   {`Queued — starts once runtime is ready (${runtimeStatusLabel})`}
                 </p>
