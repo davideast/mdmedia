@@ -252,7 +252,8 @@ export async function buildSandboxWorkspaceContextXml(
       'Injected globals inside every preview iframe:',
       '- window.studio.ai.generate({ prompt, system?, json?, model? }) -> Promise<{ text, model }>. Models: gemini-4-hydrogen (default), gemini-3.5-flash-lite, gemini-4-neon. Combined prompt+system <= 16,000 chars, 30s timeout, 30 calls/min. No API key is needed or allowed.',
       '- window.studio.rpc.register(name, { description, params? }, handler) & window.studio.rpc.unregister(name). Built-in rpc.list is reserved; register a method for each main action and state reader with plain JSON return values (params <= 64 KB, result <= 256 KB).',
-      'On Vite workspaces src/lib/studio.ts provides optional typed wrappers (`generateText`, `registerRpcMethod`, `unregisterRpcMethod`).',
+      '- window.studio.state.{get,set,delete,subscribe} persists app data across reloads and lets agents read/write it even when no tab is open (keys <= 64 chars matching /^[A-Za-z][A-Za-z0-9._-]{0,63}$/, JSON values <= 64 KB each, up to 128 keys, 120 writes/min). Store the app\'s main domain data here rather than localStorage.',
+      'On Vite workspaces src/lib/studio.ts provides optional typed wrappers (`generateText`, `registerRpcMethod`, `unregisterRpcMethod`, `getStudioState`, `setStudioState`, `deleteStudioState`, `subscribeStudioState`, `useStudioState`).',
       '</studio_runtime>',
     );
   }

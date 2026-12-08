@@ -7,6 +7,10 @@ import {
   STUDIO_STATE_SOURCE_HEADER,
   STUDIO_STATE_SYNC_CHANNEL,
   attachStudioStateHostBridge,
+  buildPrototypeBuilderSystemPrompt,
+  buildSandboxWorkspaceContextXml,
+  buildViteReactStarterFiles,
+  createPrototypeRuntimeSandbox,
   type PrototypeStateEntry,
 } from '../../studio/src/lib/prototypes';
 
@@ -410,5 +414,96 @@ describe('Studio prototype state bridge (window.studio.state)', () => {
     } finally {
       bridge.dispose();
     }
+  });
+
+  it('documents window.studio.state in builder prompts, workspace context XML, and the vite-react starter helper', async () => {
+    const starter = buildViteReactStarterFiles('Demo');
+    const studioHelper = starter['/workspace/src/lib/studio.ts'];
+    expect(typeof studioHelper).toBe('string');
+    expect(studioHelper).toContain('export function getStudioState');
+    expect(studioHelper).toContain('export function setStudioState');
+    expect(studioHelper).toContain('export function deleteStudioState');
+    expect(studioHelper).toContain('export function subscribeStudioState');
+    expect(studioHelper).toContain('export function useStudioState');
+    // Confirm the emitted TypeScript transpiles without syntax errors
+    const transpiler = new Bun.Transpiler({ loader: 'ts' });
+    expect(() => transpiler.transformSync(studioHelper!)).not.toThrow();
+
+    const streamPrompt = buildPrototypeBuilderSystemPrompt('Demo', { mode: 'stream' });
+    const toolPrompt = buildPrototypeBuilderSystemPrompt('Demo', { mode: 'tools' });
+    for (const prompt of [streamPrompt, toolPrompt]) {
+      expect(prompt).toContain('window.studio.state');
+      expect(prompt).toContain('useStudioState');
+      expect(prompt).toContain('localStorage');
+    }
+
+    const files = new Map<string, string>(
+      Object.entries(starter).filter((pair): pair is [string, string] => typeof pair[1] === 'string'),
+    );
+    const sandbox = createPrototypeRuntimeSandbox(
+      {
+        async readFile(p) {
+          const val = files.get(p);
+          if (val === undefined) throw new Error(`ENOENT ${p}`);
+          return val;
+        },
+        async writeFile(p, c) {
+          files.set(p, typeof c === 'string' ? c : new TextDecoder().decode(c));
+        },
+        async readdir(dir) {
+          const prefix = dir.endsWith('/') ? dir : `${dir}/`;
+          const seen = new Set<string>();
+          for (const key of files.keys()) {
+            if (!key.startsWith(prefix)) continue;
+            const rest = key.slice(prefix.length);
+            const slash = rest.indexOf('/');
+            seen.add(slash === -1 ? rest : rest.slice(0, slash));
+          }
+          return [...seen].sort();
+        },
+        async stat(p) {
+          const val = files.get(p);
+          if (val !== undefined) return { type: 'file' as const, size: val.length };
+          return { type: 'directory' as const, size: 0 };
+        },
+        async lstat(p) {
+          return this.stat(p);
+        },
+        async mkdir() {},
+        async rm(p) {
+          files.delete(p);
+        },
+        async rename(a, b) {
+          const val = files.get(a);
+          if (val !== undefined) {
+            files.delete(a);
+            files.set(b, val);
+          }
+        },
+        async listFiles() {
+          return [...files.entries()].map(([path, content]) => ({
+            path,
+            relativePath: path.replace(/^\/workspace\//, ''),
+            type: 'file' as const,
+            size: content.length,
+          }));
+        },
+        async install() {},
+        async spawn() {
+          return { pid: 1 };
+        },
+        async kill() {},
+        onOutput() {
+          return () => {};
+        },
+        onProcessExit() {
+          return () => {};
+        },
+      },
+      { diagnosticsSettleMs: 0 },
+    );
+    const xml = await buildSandboxWorkspaceContextXml(sandbox);
+    expect(xml).toContain('window.studio.state');
+    expect(xml).toContain('useStudioState');
   });
 });
