@@ -59,8 +59,29 @@ export interface DecisionsRequest {
 
 export interface DecisionsResponse {
   answers?: Record<string, Record<string, unknown> | undefined>;
+  /**
+   * Present instead of `answers` when the request was refused with HTTP 400.
+   * A code in `DECISIONS_BLOCK_CODES` means input safety filters blocked it.
+   */
+  error?: { code?: string; message?: string };
   /** When `block_reason` is set the input was blocked and no answers are returned. */
   prompt_feedback?: { block_reason?: string; block_reason_message?: string };
+}
+
+/** Error codes the API returns when input safety filters block a request. */
+export const DECISIONS_BLOCK_CODES: readonly string[] = [
+  'safety',
+  'prohibited_content',
+  'blocklist',
+  'image_safety',
+  'content_blocked',
+];
+
+function isBlockedResponse(response: DecisionsResponse): boolean {
+  return (
+    Boolean(response.prompt_feedback?.block_reason) ||
+    (typeof response.error?.code === 'string' && DECISIONS_BLOCK_CODES.includes(response.error.code))
+  );
 }
 
 /** The network boundary. Tests pass a fake; production passes a fetch-backed client. */
@@ -89,6 +110,11 @@ export function createFetchDecisionsClient(options: FetchDecisionsClientOptions)
         body: JSON.stringify(request),
         signal,
       });
+      if (response.status === 400) {
+        // A blocked input is reported as a 400 with an error code, not as answers.
+        const body = (await response.json().catch(() => null)) as DecisionsResponse | null;
+        if (body && isBlockedResponse(body)) return body;
+      }
       if (!response.ok) {
         throw new Error(`Decisions request failed with HTTP ${response.status}`);
       }
@@ -225,7 +251,7 @@ function unitInterval(value: unknown): number | null {
  * the input was blocked, and `null` when the response is not usable.
  */
 export function readRoutingAnswers(response: DecisionsResponse): ChatRoutingAnswers | 'blocked' | null {
-  if (response.prompt_feedback?.block_reason) return 'blocked';
+  if (isBlockedResponse(response)) return 'blocked';
   const reasoning = response.answers?.[REASONING_QUESTION];
   const tools = response.answers?.[TOOLS_QUESTION];
   if (!reasoning || !tools) return null;

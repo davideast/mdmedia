@@ -5,6 +5,7 @@ import {
   ROUTING_POLICY,
   buildRoutingRequest,
   chooseModelFromAnswers,
+  DECISIONS_BLOCK_CODES,
   createFetchDecisionsClient,
   readRoutingAnswers,
   routeChatModel,
@@ -409,6 +410,40 @@ describe('Fetch-backed Decisions client', () => {
     expect((calls[0]!.init.headers as Record<string, string>)['x-goog-api-key']).toBe('test-key');
     expect(JSON.parse(String(calls[0]!.init.body))).toEqual(request);
     expect(readRoutingAnswers(response)).toMatchObject({ reasoning: { score: 0.2 } });
+  });
+
+  it('reports an input blocked by safety filters, which arrives as HTTP 400, as blocked', async () => {
+    for (const code of DECISIONS_BLOCK_CODES) {
+      const client = createFetchDecisionsClient({
+        apiKey: 'test-key',
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ error: { code, message: 'Request blocked.' } }), {
+            status: 400,
+          })) as unknown as typeof fetch,
+      });
+      const response = await client.create(buildRoutingRequest(INPUT), {
+        signal: new AbortController().signal,
+      });
+      expect(readRoutingAnswers(response)).toBe('blocked');
+
+      const outcome = await routeChatModel({ client, input: INPUT, defaultModel: 'gemini-3.8-flash' });
+      expect(outcome.model).toBe('gemini-3.8-flash');
+      expect(outcome.routing).toMatchObject({ fallbackReason: 'blocked', answers: null });
+    }
+  });
+
+  it('treats any other HTTP 400 as an error, not a block', async () => {
+    for (const body of ['{"error":{"code":"invalid_request","message":"bad key"}}', 'not json', '{}']) {
+      const client = createFetchDecisionsClient({
+        apiKey: 'test-key',
+        fetchImpl: (async () => new Response(body, { status: 400 })) as unknown as typeof fetch,
+      });
+      await expect(
+        client.create(buildRoutingRequest(INPUT), { signal: new AbortController().signal }),
+      ).rejects.toThrow('HTTP 400');
+      const outcome = await routeChatModel({ client, input: INPUT, defaultModel: 'gemini-3.8-flash' });
+      expect(outcome.routing).toMatchObject({ fallbackReason: 'error' });
+    }
   });
 
   it('rejects on a non-2xx response', async () => {
