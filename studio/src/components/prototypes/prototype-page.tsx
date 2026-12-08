@@ -41,9 +41,11 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { usePublishChatViewContext } from '@/lib/chat-context-bridge';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
-import { auth, db } from '@/lib/firebase';
-import { retryDeniedListener } from '@/lib/retry-denied-listener';
+import { auth } from '@/lib/firebase';
+import {
+  subscribePendingPrototypeRpcCalls,
+  subscribePrototypeStateEntries,
+} from '@/lib/prototypes/studio-listeners';
 import {
   MediaClientError,
   STUDIO_MUTATION_EVENT,
@@ -107,7 +109,6 @@ import {
   shouldPersistPrototypeTurnOutcome,
   turnsToHistoryEntries,
   type ManagedPreviewDriver,
-  type ObservedRpcCallDoc,
   type PracticeJournal,
   type PracticeJournalStorePort,
   type PracticePreviewBridge,
@@ -115,7 +116,6 @@ import {
   type PrototypeAgentController,
   type PrototypeContainerRecovery,
   type PrototypeRpcTabAgent,
-  type PrototypeStateEntry,
   type StudioPrototypeModelClient,
   type WorkspaceFileEntry,
 } from '@/lib/prototypes';
@@ -684,47 +684,7 @@ function PrototypeEditor({
         apiPath,
         bridge: rpcBridge,
         getIdToken: async () => (await auth().currentUser?.getIdToken()) ?? null,
-        subscribeCalls: (onCalls) => {
-          const callsQuery = query(
-            collection(db(), 'prototypes', id, 'rpcCalls'),
-            where('ownerUid', '==', uid),
-          );
-          return retryDeniedListener(
-            (onError) =>
-              onSnapshot(
-                callsQuery,
-                (snapshot) => {
-                  const calls: ObservedRpcCallDoc[] = snapshot.docs.map((doc) => {
-                    const data = doc.data() as Record<string, unknown>;
-                    const rawStatus = data.status;
-                    const status =
-                      rawStatus === 'pending' ||
-                      rawStatus === 'claimed' ||
-                      rawStatus === 'completed' ||
-                      rawStatus === 'error'
-                        ? rawStatus
-                        : 'error';
-                    const rawParams = data.params;
-                    const params =
-                      rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
-                        ? (rawParams as Record<string, unknown>)
-                        : {};
-                    return {
-                      id: doc.id,
-                      method: typeof data.method === 'string' ? data.method : '',
-                      params,
-                      status,
-                      expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : 0,
-                    };
-                  });
-                  onCalls(calls);
-                },
-                onError,
-              ),
-            () => {},
-            { retries: 4, delayMs: 400 },
-          );
-        },
+        subscribeCalls: (onCalls) => subscribePendingPrototypeRpcCalls(id, uid, onCalls),
       });
 
       const handlePageHide = () => {
@@ -812,42 +772,7 @@ function PrototypeEditor({
             },
           });
         },
-        subscribeEntries: (onEntries) => {
-          const stateQuery = query(
-            collection(db(), 'prototypes', id, 'state'),
-            where('ownerUid', '==', uid),
-          );
-          return retryDeniedListener(
-            (onError) =>
-              onSnapshot(
-                stateQuery,
-                (snapshot) => {
-                  const entries: PrototypeStateEntry[] = [];
-                  for (const doc of snapshot.docs) {
-                    const data = doc.data() as Record<string, unknown>;
-                    if (typeof data.valueJson !== 'string') continue;
-                    let parsedValue: unknown;
-                    try {
-                      parsedValue = JSON.parse(data.valueJson);
-                    } catch {
-                      continue;
-                    }
-                    entries.push({
-                      key: typeof data.key === 'string' && data.key ? data.key : doc.id,
-                      value: parsedValue,
-                      version: typeof data.version === 'number' ? data.version : 1,
-                      updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : 0,
-                      updatedBy: data.updatedBy === 'prototype' ? 'prototype' : 'api',
-                    });
-                  }
-                  onEntries(entries);
-                },
-                onError,
-              ),
-            () => {},
-            { retries: 4, delayMs: 400 },
-          );
-        },
+        subscribeEntries: (onEntries) => subscribePrototypeStateEntries(id, uid, onEntries),
       });
 
       activeStop = () => {
