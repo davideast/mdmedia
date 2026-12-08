@@ -8,7 +8,10 @@
 export type RightColumnMode = 'inspector' | 'chat';
 
 export const CHAT_MODELS = [
+  'gemini-4-carbon',
+  'gemini-4-neon',
   'gemini-4-argon',
+  'gemini-4-hydrogen',
   'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
 ] as const;
@@ -24,10 +27,28 @@ export const CHAT_MODEL_OPTIONS: ReadonlyArray<{
   hint: string;
 }> = [
   {
+    value: 'gemini-4-carbon',
+    label: 'gemini-4-carbon',
+    shortLabel: 'gemini-4-carbon',
+    hint: 'Most capable; deep reasoning for the hardest, longest tasks',
+  },
+  {
+    value: 'gemini-4-neon',
+    label: 'gemini-4-neon',
+    shortLabel: 'gemini-4-neon',
+    hint: 'Fast frontier reasoning for complex day-to-day work',
+  },
+  {
     value: 'gemini-4-argon',
     label: 'gemini-4-argon',
     shortLabel: 'gemini-4-argon',
     hint: 'Frontier reasoning and complex multi-step synthesis',
+  },
+  {
+    value: 'gemini-4-hydrogen',
+    label: 'gemini-4-hydrogen',
+    shortLabel: 'gemini-4-hydrogen',
+    hint: 'Fast, lightweight reasoning for quick everyday tasks',
   },
   {
     value: 'gemini-3.8-flash',
@@ -112,9 +133,10 @@ export function isEffortSupportedForModel(
 }
 
 /**
- * Clamps effort levels unsupported by specific models (`gemini-4-argon` and
- * `gemini-3.8-flash` reject `THINKING_LEVEL_MINIMAL` with HTTP 400 and use
- * `low` as their minimum explicit thinking level).
+ * Clamps effort levels unsupported by specific models. Only
+ * `gemini-3.5-flash-lite` accepts `THINKING_LEVEL_MINIMAL`; the `gemini-4-*`
+ * models and `gemini-3.8-flash` reject it with HTTP 400 and use `low` as their
+ * minimum explicit thinking level.
  */
 export function normalizeEffortForModel(
   model: string | null | undefined,

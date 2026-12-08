@@ -10,6 +10,7 @@ import {
 import {
   CHAT_EFFORT_LEVELS,
   CHAT_MODELS,
+  CHAT_MODEL_OPTIONS,
   DEFAULT_CHAT_EFFORT,
   DEFAULT_CHAT_MODEL,
   formatActiveViewPillLabel,
@@ -17,6 +18,8 @@ import {
   formatClockSeconds,
   isChatEffortLevel,
   isChatModelName,
+  isEffortSupportedForModel,
+  normalizeEffortForModel,
   orderChatResultParts,
   type ChatResultPart,
 } from "../../studio/src/lib/chat/types";
@@ -317,9 +320,12 @@ describe("ChatMarkdown & tokenizeInlineChatSegments", () => {
 });
 
 describe("Chat model & reasoning effort catalog, formatting & settings persistence", () => {
-  it("exposes the three supported chat models and five reasoning effort levels", () => {
+  it("exposes the six supported chat models and five reasoning effort levels", () => {
     expect(CHAT_MODELS).toEqual([
+      "gemini-4-carbon",
+      "gemini-4-neon",
       "gemini-4-argon",
+      "gemini-4-hydrogen",
       "gemini-3.8-flash",
       "gemini-3.5-flash-lite",
     ]);
@@ -331,6 +337,9 @@ describe("Chat model & reasoning effort catalog, formatting & settings persisten
       "high",
     ]);
 
+    expect(isChatModelName("gemini-4-hydrogen")).toBe(true);
+    expect(isChatModelName("gemini-4-carbon")).toBe(true);
+    expect(isChatModelName("gemini-4-neon")).toBe(true);
     expect(isChatModelName("gemini-4-argon")).toBe(true);
     expect(isChatModelName("gemini-3.8-flash")).toBe(true);
     expect(isChatModelName("gemini-3.5-flash-lite")).toBe(true);
@@ -339,6 +348,30 @@ describe("Chat model & reasoning effort catalog, formatting & settings persisten
     expect(isChatEffortLevel("high")).toBe(true);
     expect(isChatEffortLevel("minimal")).toBe(true);
     expect(isChatEffortLevel("turbo")).toBe(false);
+  });
+
+  it("lists every chat model once in the picker, in catalog order, with a hint", () => {
+    expect(CHAT_MODEL_OPTIONS.map((option) => option.value)).toEqual([...CHAT_MODELS]);
+    for (const option of CHAT_MODEL_OPTIONS) {
+      expect(option.label).toBe(option.value);
+      expect(option.hint.trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  it("clamps minimal effort to low on every model except gemini-3.5-flash-lite", () => {
+    for (const model of CHAT_MODELS) {
+      const acceptsMinimal = model === "gemini-3.5-flash-lite";
+      expect(isEffortSupportedForModel(model, "minimal")).toBe(acceptsMinimal);
+      expect(normalizeEffortForModel(model, "minimal")).toBe(acceptsMinimal ? "minimal" : "low");
+      for (const effort of ["auto", "low", "medium", "high"] as const) {
+        expect(normalizeEffortForModel(model, effort)).toBe(effort);
+      }
+    }
+    expect(formatChatSelectorLabel("gemini-4-hydrogen", "minimal")).toBe(
+      "gemini-4-hydrogen · Low",
+    );
+    expect(formatChatSelectorLabel("gemini-4-carbon", "high")).toBe("gemini-4-carbon · High");
+    expect(formatChatSelectorLabel("gemini-4-neon", "auto")).toBe("gemini-4-neon");
   });
 
   it("formats compact composer selector labels cleanly across effort states", () => {

@@ -1372,4 +1372,65 @@ describe('Prototype shared @google/genai Interactions ModelClient & SSE route', 
     metaLifecycleClient.setModelConfig({ model: 'gemini-3.5-flash-lite' });
     expect(metaLifecycleClient.getLastStepModelMeta()).toBeNull();
   });
+
+  it('falls back from each newer gemini-4 model to gemini-3.8-flash when the first attempt is unavailable', async () => {
+    for (const requested of ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen'] as const) {
+      const attempts: Array<{ model: string; thinkingLevel: unknown }> = [];
+      const client = createStudioPrototypeModelClient({
+        prototypeId: `pt_fallback_${requested}`,
+        model: requested,
+        effort: 'high',
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          const stream = createPrototypeModelSseStream({
+            requestBody: body,
+            signal: (init?.signal as AbortSignal | undefined) ?? new AbortController().signal,
+            firstTokenTimeoutMs: 25,
+            contentStreamClient: {
+              async generateContentStream(params) {
+                attempts.push({
+                  model: params.model,
+                  thinkingLevel: params.config?.thinkingConfig?.thinkingLevel,
+                });
+                if (params.model === requested) {
+                  throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+                }
+                return (async function* (): AsyncGenerator<GenerateContentResponse> {
+                  yield {
+                    candidates: [
+                      { content: { role: 'model', parts: [{ text: 'Answered on fallback.' }] } },
+                    ],
+                    usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 4 },
+                  } as unknown as GenerateContentResponse;
+                })();
+              },
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        },
+      });
+
+      const events: ModelEvent[] = [];
+      for await (const ev of client.chat(
+        { messages: [{ role: 'user', text: 'Build it' }], tools: [], toolUseEnabled: false },
+        new AbortController().signal,
+      )) {
+        events.push(ev);
+      }
+
+      expect(attempts).toEqual([
+        { model: requested, thinkingLevel: 'HIGH' },
+        { model: 'gemini-3.8-flash', thinkingLevel: 'LOW' },
+      ]);
+      expect(events).toContainEqual({ kind: 'text', text: 'Answered on fallback.' });
+      expect(client.getLastStepModelMeta()).toEqual({
+        resolvedModel: 'gemini-3.8-flash',
+        resolvedEffort: 'low',
+        fallbackFrom: requested,
+      });
+    }
+  });
 });
