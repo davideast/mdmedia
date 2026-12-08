@@ -48,6 +48,7 @@ import {
 } from "@/lib/chat/types";
 import { ChatActionCard } from "./chat-action-card";
 import { ChatReferenceChip } from "./chat-reference-chip";
+import { ChatRoutingNote } from "./chat-routing-note";
 import { ChatComposer } from "./chat-composer";
 import {
   ChatMarkdown,
@@ -687,6 +688,8 @@ export function ChatPanel({
                     onSeekTimestamp={handleSeekTimestamp}
                   />
                 ) : null}
+
+                <ChatRoutingNote message={message} />
               </div>
             );
           })}

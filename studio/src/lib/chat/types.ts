@@ -208,6 +208,20 @@ export function formatChatSelectionLabel(
   return `${AUTO_CHAT_MODEL_OPTION.shortLabel} · ${effortOpt?.label ?? effort}`;
 }
 
+/**
+ * The settings to save for a selection. A real model also becomes the saved
+ * chat model, which other model pickers read. Auto leaves that model alone, so
+ * they keep the last model chosen by hand.
+ */
+export function chatModelSelectionSettings(selection: ChatModelSelection): {
+  chatModelSelection: ChatModelSelection;
+  chatModel?: ChatModelName;
+} {
+  return selection === AUTO_CHAT_MODEL
+    ? { chatModelSelection: selection }
+    : { chatModelSelection: selection, chatModel: selection };
+}
+
 /** How much reasoning the router judged a message to need. */
 export type ChatRoutingTier = 'light' | 'ordinary' | 'complex';
 

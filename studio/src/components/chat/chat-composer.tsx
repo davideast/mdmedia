@@ -24,8 +24,9 @@ import {
 } from "@/lib/chat/slash-commands";
 import {
   CHAT_EFFORT_OPTIONS,
+  AUTO_CHAT_MODEL_OPTION,
   CHAT_MODEL_OPTIONS,
-  formatChatSelectorLabel,
+  formatChatSelectionLabel,
   type SlashCommandId,
 } from "@/lib/chat/types";
 import { ChatAmbientPill } from "./chat-ambient-pill";
@@ -382,7 +383,7 @@ export function ChatComposer(): JSX.Element {
                 className="t-mono inline-flex h-6 max-w-[240px] cursor-pointer items-center gap-1 rounded-md px-2 text-[11.5px] text-ink-muted transition-colors hover:bg-[var(--surface-inset)] hover:text-foreground"
               >
                 <span className="truncate">
-                  {formatChatSelectorLabel(chat.chatModel, chat.chatEffort)}
+                  {formatChatSelectionLabel(chat.chatModelSelection, chat.chatEffort)}
                 </span>
                 <ChevronDown size={11} className="shrink-0 opacity-70" />
               </button>
@@ -397,12 +398,12 @@ export function ChatComposer(): JSX.Element {
               <div className="px-2 py-1 text-[11px] font-medium text-ink-faint">
                 Model
               </div>
-              {CHAT_MODEL_OPTIONS.map((opt) => {
-                const selected = chat.chatModel === opt.value;
+              {[AUTO_CHAT_MODEL_OPTION, ...CHAT_MODEL_OPTIONS].map((opt) => {
+                const selected = chat.chatModelSelection === opt.value;
                 return (
                   <DropdownMenuItem
                     key={opt.value}
-                    onSelect={() => chat.setChatModel(opt.value)}
+                    onSelect={() => chat.setChatModelSelection(opt.value)}
                     className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2 py-1.5"
                   >
                     <div className="flex min-w-0 flex-col gap-0.5">
