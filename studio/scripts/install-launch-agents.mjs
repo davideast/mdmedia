@@ -2,6 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pyricProxyArgs } from './pyric-proxy-args.mjs';
 
 const studio = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const host = process.argv[2];
@@ -21,7 +22,7 @@ const studioAgent = plist(`
   <key>Label</key>${item('com.mdmedia.studio')}
   <key>ProgramArguments</key>${args([
     process.execPath, join(studio, 'node_modules', '@pyric', 'cli', 'dist', 'cli', 'index.js'),
-    'sandbox', '--hosted', '--allowed-host', host, '--no-open', '--',
+    'sandbox', '--hosted', ...pyricProxyArgs({ hosts: host, pagePort: '3000' }), '--no-open', '--',
     join(studio, 'node_modules', '.bin', 'next'), 'start', '--hostname', '127.0.0.1', '--port', '3000',
   ])}
   <key>WorkingDirectory</key>${item(studio)}

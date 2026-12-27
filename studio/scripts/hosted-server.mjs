@@ -4,6 +4,7 @@ import { copyFile } from 'node:fs/promises';
 import net from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pyricProxyArgsFromEnv } from './pyric-proxy-args.mjs';
 
 const studio = dirname(dirname(fileURLToPath(import.meta.url)));
 process.chdir(studio);
@@ -95,7 +96,7 @@ try {
       await run([
         'node_modules/@pyric/cli/dist/cli/index.js', 'sandbox', '--hosted', '--no-open',
         '--host', '127.0.0.1', '--port', backendPort,
-        ...(process.env.MDMEDIA_ALLOWED_DEV_ORIGINS ? ['--allowed-host', process.env.MDMEDIA_ALLOWED_DEV_ORIGINS] : []),
+        ...pyricProxyArgsFromEnv(process.env, port),
         '--', next, 'start', '--hostname', '127.0.0.1', '--port', port,
       ], { MDMEDIA_DIST_DIR: '.next-hosted' });
     } finally {

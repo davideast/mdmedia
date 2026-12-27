@@ -27,20 +27,7 @@ if (fs.existsSync(bridgeUrlPath)) {
   }
 }
 
-// 2. Forward --allowed-host and boundHost to Pyric hosted namespace routes in cli/serve.js
-const serveCliPath = path.join(cliDist, 'cli', 'serve.js');
-if (fs.existsSync(serveCliPath)) {
-  let content = fs.readFileSync(serveCliPath, 'utf8');
-  const target = '            projectDir: opts.cwd,\n            appPorts,';
-  const replacement = "            projectDir: opts.cwd,\n            boundHost: opts.host ?? 'localhost',\n            allowedHosts: opts.allowedHosts,\n            appPorts,";
-  if (content.includes(target) && !content.includes('allowedHosts: opts.allowedHosts,\n            appPorts,')) {
-    content = content.replace(target, replacement);
-    fs.writeFileSync(serveCliPath, content, 'utf8');
-    console.log('[patch] Forwarded allowed hosts to Pyric hosted namespace routes');
-  }
-}
-
-// 3. Patch storage.js to uncap MAX_STORAGE_OP_BYTES for Node hosted SQLite storage (up to 512 MiB)
+// 2. Patch storage.js to uncap MAX_STORAGE_OP_BYTES for Node hosted SQLite storage (up to 512 MiB)
 const storageProtocolPath = path.join(cliDist, 'serve', 'worker', 'protocol', 'storage.js');
 if (fs.existsSync(storageProtocolPath)) {
   let content = fs.readFileSync(storageProtocolPath, 'utf8');
@@ -53,7 +40,7 @@ if (fs.existsSync(storageProtocolPath)) {
   }
 }
 
-// 4. Patch bridge/protocol.js to uncap MAX_BRIDGE_FRAME_BYTES and MAX_QUEUED_OPERATION_BYTES (up to 768 MiB)
+// 3. Patch bridge/protocol.js to uncap MAX_BRIDGE_FRAME_BYTES and MAX_QUEUED_OPERATION_BYTES (up to 768 MiB)
 const bridgeProtocolPath = path.join(cliDist, 'bridge', 'protocol.js');
 if (fs.existsSync(bridgeProtocolPath)) {
   let content = fs.readFileSync(bridgeProtocolPath, 'utf8');
@@ -76,26 +63,7 @@ if (fs.existsSync(bridgeProtocolPath)) {
   }
 }
 
-// 5. Patch @pyric/cli/dist/serve/server.js so Next.js dev proxy requests pass isAllowedOrigin on allowed hosts
-const serveServerPath = path.join(cliDist, 'serve', 'server.js');
-if (fs.existsSync(serveServerPath)) {
-  let content = fs.readFileSync(serveServerPath, 'utf8');
-  const targetOriginCheck = `    const allowedHost = isAllowedHost(hostname, boundHost, extra);
-    if (!allowedHost)
-        return false;`;
-  const replacementOriginCheck = `    const allowedHost = isAllowedHost(hostname, boundHost, extra);
-    if (!allowedHost)
-        return false;
-    if (allowedHost)
-        return true;`;
-  if (content.includes(targetOriginCheck) && !content.includes('if (allowedHost)\n        return true;')) {
-    content = content.replace(targetOriginCheck, replacementOriginCheck);
-    fs.writeFileSync(serveServerPath, content, 'utf8');
-    console.log('[patch] Patched @pyric/cli/dist/serve/server.js isAllowedOrigin to allow proxied dev port origins');
-  }
-}
-
-// 6. Prevent Next.js Turbopack/Webpack from statically resolving `new URL("./", import.meta.url)`
+// 4. Prevent Next.js Turbopack/Webpack from statically resolving `new URL("./", import.meta.url)`
 // as a directory asset import in `@inbrowser/node/dist/runtime.js` while preserving identical runtime URL resolution.
 const inbrowserRuntimePath = path.join(__dirname, '..', 'node_modules', '@inbrowser', 'node', 'dist', 'runtime.js');
 if (fs.existsSync(inbrowserRuntimePath)) {
@@ -114,27 +82,15 @@ if (fs.existsSync(inbrowserRuntimePath)) {
   }
 }
 
-// 7. Enable permessage-deflate on `/__pyric/sandbox` WebSocket server (shrinks
-// large observation-history replays ~5x over reverse proxies) and match the
-// upgrade pathname without hanging on proxy-appended query parameters.
+// 5. Enable permessage-deflate on the `/__pyric/sandbox` WebSocket server. It shrinks large
+// observation-history replays about 5x over reverse proxies.
 const bridgeMountPath = path.join(cliDist, 'serve', 'bridge-mount.js');
 if (fs.existsSync(bridgeMountPath)) {
-  let content = fs.readFileSync(bridgeMountPath, 'utf8');
-  let changed = false;
-  const wssTarget = 'const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_BRIDGE_FRAME_BYTES });';
-  const wssReplacement = 'const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_BRIDGE_FRAME_BYTES, perMessageDeflate: { threshold: 1024 } });';
-  if (content.includes(wssTarget)) {
-    content = content.replace(wssTarget, wssReplacement);
-    changed = true;
-  }
-  const pathTarget = "const isUnrelatedPath = (req.url ?? '') !== WS_PATH;";
-  const pathReplacement = "const isUnrelatedPath = (req.url ?? '').split('?')[0] !== WS_PATH;";
-  if (content.includes(pathTarget)) {
-    content = content.replace(pathTarget, pathReplacement);
-    changed = true;
-  }
-  if (changed) {
-    fs.writeFileSync(bridgeMountPath, content, 'utf8');
-    console.log('[patch] Enabled WebSocket perMessageDeflate and pathname matching in bridge-mount.js');
+  const content = fs.readFileSync(bridgeMountPath, 'utf8');
+  const target = 'const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_BRIDGE_FRAME_BYTES });';
+  const replacement = 'const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_BRIDGE_FRAME_BYTES, perMessageDeflate: { threshold: 1024 } });';
+  if (content.includes(target)) {
+    fs.writeFileSync(bridgeMountPath, content.replace(target, replacement), 'utf8');
+    console.log('[patch] Enabled WebSocket perMessageDeflate in bridge-mount.js');
   }
 }

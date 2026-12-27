@@ -13,6 +13,7 @@ import { execSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pyricProxyArgsFromEnv } from './pyric-proxy-args.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -151,9 +152,7 @@ async function start() {
     [path.join(STUDIO_DIR, 'node_modules', '@pyric', 'cli', 'dist', 'cli', 'index.js'),
       'sandbox', '--hosted', '--no-open',
       '--port', PYRIC_PORT,
-      ...(process.env.MDMEDIA_ALLOWED_DEV_ORIGINS
-        ? ['--allowed-host', process.env.MDMEDIA_ALLOWED_DEV_ORIGINS]
-        : []),
+      ...pyricProxyArgsFromEnv(process.env, PORT),
       '--', 'next', 'dev', '--hostname', '127.0.0.1', '--port', PORT],
     {
       cwd: STUDIO_DIR,
