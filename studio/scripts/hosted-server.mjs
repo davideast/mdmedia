@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
-import net from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pyricProxyArgsFromEnv } from './pyric-proxy-args.mjs';
+import { isTcpListening } from './tcp-listening.mjs';
 
 const studio = dirname(dirname(fileURLToPath(import.meta.url)));
 process.chdir(studio);
@@ -43,20 +43,6 @@ async function run(args, overrides = {}) {
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', terminate);
   }
-}
-
-function isTcpListening(targetPort) {
-  return new Promise((resolve) => {
-    const socket = net.connect({ host: '127.0.0.1', port: Number(targetPort) });
-    socket.once('connect', () => {
-      socket.destroy();
-      resolve(true);
-    });
-    socket.once('error', () => {
-      socket.destroy();
-      resolve(false);
-    });
-  });
 }
 
 async function startCompanionIfIdle() {
