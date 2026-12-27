@@ -12,19 +12,19 @@ const hasStudioNodeModules = fs.existsSync(
 );
 
 describe.skipIf(!hasStudioNodeModules)('Studio @inbrowser/* clean browser dependencies', () => {
-  it('installs published @inbrowser/node 0.6.0 and @inbrowser/driver 0.5.0 from npm with no vendored tarballs, full exports, and preview-origin assets', async () => {
+  it('installs published @inbrowser/node 0.12.0 and @inbrowser/driver 0.6.1 from npm with no vendored tarballs, full exports, and preview-origin assets', async () => {
     const vendored = fs.existsSync(vendorDir) ? fs.readdirSync(vendorDir) : [];
     expect(vendored.some((f) => /^inbrowser-node-.*\.tgz$/.test(f))).toBe(false);
     expect(vendored.some((f) => /^inbrowser-driver-.*\.tgz$/.test(f))).toBe(false);
     expect(fs.existsSync(path.join(vendorDir, 'inbrowser-node-preview-origin'))).toBe(false);
 
     const rootPkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
-    expect(rootPkg.devDependencies['@inbrowser/node']).toBe('0.6.0');
+    expect(rootPkg.devDependencies['@inbrowser/node']).toBe('0.12.0');
 
     const studioPkg = JSON.parse(fs.readFileSync(path.join(studioDir, 'package.json'), 'utf8'));
     expect(studioPkg.dependencies['inbrowser-node']).toBeUndefined();
-    expect(studioPkg.dependencies['@inbrowser/node']).toBe('0.6.0');
-    expect(studioPkg.dependencies['@inbrowser/driver']).toBe('0.5.0');
+    expect(studioPkg.dependencies['@inbrowser/node']).toBe('0.12.0');
+    expect(studioPkg.dependencies['@inbrowser/driver']).toBe('0.6.1');
     expect(fs.existsSync(path.join(nodeModulesDir, 'inbrowser-node'))).toBe(false);
     const depKeys = Object.keys(studioPkg.dependencies);
     expect(depKeys.indexOf('@inbrowser/driver')).toBe(depKeys.indexOf('@inbrowser/agent') + 1);
@@ -33,7 +33,7 @@ describe.skipIf(!hasStudioNodeModules)('Studio @inbrowser/* clean browser depend
       fs.readFileSync(path.join(nodeModulesDir, '@inbrowser/node/package.json'), 'utf8'),
     );
     expect(nodePkg.name).toBe('@inbrowser/node');
-    expect(nodePkg.version).toBe('0.6.0');
+    expect(nodePkg.version).toBe('0.12.0');
     expect(Object.keys(nodePkg.exports).sort()).toEqual([
       '.',
       './assets/*',
@@ -92,15 +92,10 @@ describe.skipIf(!hasStudioNodeModules)('Studio @inbrowser/* clean browser depend
     expect(vendored.some((f) => /^inbrowser-.*\.tgz$/.test(f))).toBe(false);
 
     const studioPkg = JSON.parse(fs.readFileSync(path.join(studioDir, 'package.json'), 'utf8'));
-    for (const pkgName of [
-      '@inbrowser/agent',
-      '@inbrowser/driver',
-      '@inbrowser/model',
-      '@inbrowser/sandbox',
-    ]) {
+    for (const pkgName of ['@inbrowser/agent', '@inbrowser/model', '@inbrowser/sandbox']) {
       expect(studioPkg.dependencies[pkgName]).toBe('0.5.0');
     }
-    expect(studioPkg.dependencies['@inbrowser/node']).toBe('0.6.0');
+    expect(studioPkg.dependencies['@inbrowser/node']).toBe('0.12.0');
     expect(studioPkg.scripts['vendor:inbrowser-node']).toBeUndefined();
     expect(studioPkg.scripts['vendor:inbrowser-agent']).toBeUndefined();
     expect(studioPkg.scripts['vendor:inbrowser-driver']).toBeUndefined();
@@ -133,7 +128,7 @@ describe.skipIf(!hasStudioNodeModules)('Studio @inbrowser/* clean browser depend
       './puppeteer',
       './tools',
     ]);
-    expect(driverPkg.version).toBe('0.5.0');
+    expect(driverPkg.version).toBe('0.6.1');
     expect(driverPkg.dependencies ?? {}).toEqual({});
 
     const agentPkg = JSON.parse(

@@ -228,7 +228,7 @@ describe('Prototype container close detection & recovery', () => {
 
     try {
       const client = PrototypeRuntimeClient.createSandboxClient({
-        hostUrl: 'https://studio-proxy.example.com/__prototype_runtime/proxy-sandbox.html',
+        hostUrl: 'https://studio-proxy.example.com/__prototype_runtime/boot-options.json',
         previewMode: 'prefix',
         allowSameOrigin: true,
         bootSandbox: async () =>
@@ -659,7 +659,7 @@ describe('Prototype container close detection & recovery', () => {
 
     try {
       const client = PrototypeRuntimeClient.createSandboxClient({
-        hostUrl: 'https://studio-proxy.example.com/__prototype_runtime/proxy-sandbox.html',
+        hostUrl: 'https://studio-proxy.example.com/__prototype_runtime/boot-options.json',
         previewMode: 'prefix',
         allowSameOrigin: true,
         bootSandbox: async () =>

@@ -378,7 +378,7 @@ describe('PrototypeRuntimeClient protocol & security', () => {
       ),
     ).toEqual({
       mode: 'prefix',
-      hostUrl: 'https://preview-proxy.example.com/__prototype_runtime/proxy-sandbox.html',
+      hostUrl: 'https://preview-proxy.example.com/__prototype_runtime/boot-options.json',
       previewOriginTemplate: null,
     });
 

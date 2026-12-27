@@ -91,27 +91,32 @@ const MIME_TYPES = {
 
 const contextCompilerWasmUrl = (process.env.PROTOTYPE_CONTEXT_COMPILER_WASM_URL || '').trim();
 
-function buildAsyncContextBlock() {
-  if (contextCompilerWasmUrl) {
-    return `
-      asyncContext: 'experimental',
-      contextCompilerWasmURL: ${JSON.stringify(contextCompilerWasmUrl)},`;
-  }
-  if (fs.existsSync(path.join(distRoot, 'context-esbuild.wasm'))) {
-    return `
-      asyncContext: 'experimental',`;
-  }
-  return '';
+/** Boot limits shared by every topology. Clients can narrow the egress policy, never widen it. */
+function buildBootOptions(overrides) {
+  const hasContextCompiler =
+    contextCompilerWasmUrl || fs.existsSync(path.join(distRoot, 'context-esbuild.wasm'));
+  return {
+    ...(hasContextCompiler ? { asyncContext: 'experimental' } : {}),
+    ...(contextCompilerWasmUrl ? { contextCompilerWasmURL: contextCompilerWasmUrl } : {}),
+    httpAgentMode: 'fetch',
+    httpOmitHeaders: REGISTRY_OMIT_HEADERS,
+    resources: {
+      child: { maxProcesses: 16 },
+      filesystem: {
+        maxTotalBytes: 268435456,
+        maxInodes: 20000,
+        maxOpenDescriptors: 1024,
+      },
+    },
+    httpBlockedHosts: ['127.0.0.1', 'localhost', '[::1]', '169.254.169.254'],
+    ...overrides,
+  };
 }
 
 const SKIP_WAITING_LISTENER =
   'self.addEventListener("message", (event) => { if (event.data && event.data.type === "mdmedia:skip-waiting") self.skipWaiting(); });';
 
 let cachedPrefixSw = { key: '', body: '' };
-
-function rewriteModuleSwImports(source, basePrefix = '/__prototype_runtime/') {
-  return source.replace(/\b(from|import)\s*(["'])\.\//g, `$1$2${basePrefix}`);
-}
 
 async function loadPrefixServiceWorker() {
   const swPath = path.join(distRoot, 'sw.js');
@@ -120,39 +125,25 @@ async function loadPrefixServiceWorker() {
   if (cachedPrefixSw.key === cacheKey && cachedPrefixSw.body) {
     return cachedPrefixSw.body;
   }
-  const raw = (await readFile(swPath, 'utf8')).replace(/\/\/# sourceMappingURL=.*$/m, '').trim();
-  let swBody = raw;
-  if (/^\s*import[\s{"']/m.test(raw)) {
-    try {
-      const { build } = await import('esbuild');
-      const result = await build({
-        entryPoints: [swPath],
-        bundle: true,
-        format: 'iife',
-        platform: 'browser',
-        target: 'es2022',
-        minify: true,
-        write: false,
-      });
-      swBody = result.outputFiles[0].text.trim();
-    } catch {
-      swBody = rewriteModuleSwImports(raw);
-    }
-  }
-  const body = `${swBody}\n${SKIP_WAITING_LISTENER}\n`;
+  const source = (await readFile(swPath, 'utf8')).replace(/\/\/# sourceMappingURL=.*$/m, '').trim();
+  const body = `${source}\n${SKIP_WAITING_LISTENER}\n`;
   cachedPrefixSw = { key: cacheKey, body };
   return body;
 }
 
 function buildSandboxHtml() {
-  const asyncContextBlock = buildAsyncContextBlock();
-  const previewBlock = disablePreviewOrigin
-    ? ''
-    : `
-      preview: {
-        origin: ${JSON.stringify(`http://{container}-{port}.localhost:${previewPort}`)},
-        embedderPolicy: 'require-corp',
-      },`;
+  const bootOptions = buildBootOptions({
+    assetBaseURL: '/',
+    serviceWorker: 'register',
+    ...(disablePreviewOrigin
+      ? {}
+      : {
+          preview: {
+            origin: `http://{container}-{port}.localhost:${previewPort}`,
+            embedderPolicy: 'require-corp',
+          },
+        }),
+  });
   return `<!doctype html>
 <meta charset="utf-8" />
 <script type="module">
@@ -160,58 +151,17 @@ function buildSandboxHtml() {
 
   installSandboxHost({
     allowedParentOrigins: ${JSON.stringify(allowedParentOrigins)},
-    bootOptions: {${asyncContextBlock}
-      assetBaseURL: '/',
-      serviceWorker: 'register',
-      httpAgentMode: 'fetch',
-      httpOmitHeaders: ${JSON.stringify(REGISTRY_OMIT_HEADERS)},
-      resources: {
-        child: { maxProcesses: 16 },
-        filesystem: {
-          maxTotalBytes: 268435456,
-          maxInodes: 20000,
-          maxOpenDescriptors: 1024,
-        },
-      },
-      // Host-enforced egress blocklist (client bootOptions can only narrow, never widen):
-      httpBlockedHosts: ['127.0.0.1', 'localhost', '[::1]', '169.254.169.254'],${previewBlock}
-    },
-  });
-</script>
-`;
-}
-
-function buildProxySandboxHtml() {
-  const asyncContextBlock = buildAsyncContextBlock();
-  return `<!doctype html>
-<meta charset="utf-8" />
-<script type="module">
-  import { installSandboxHost } from './runtime.js';
-
-  installSandboxHost({
-    allowedParentOrigins: [window.location.origin, ...${JSON.stringify(extraAllowedOrigins)}],
-    bootOptions: {${asyncContextBlock}
-      assetBaseURL: '/__prototype_runtime/',
-      serviceWorker: 'existing',
-      httpAgentMode: 'fetch',
-      httpOmitHeaders: ${JSON.stringify(REGISTRY_OMIT_HEADERS)},
-      resources: {
-        child: { maxProcesses: 16 },
-        filesystem: {
-          maxTotalBytes: 268435456,
-          maxInodes: 20000,
-          maxOpenDescriptors: 1024,
-        },
-      },
-      httpBlockedHosts: ['127.0.0.1', 'localhost', '[::1]', '169.254.169.254'],
-    },
+    bootOptions: ${JSON.stringify(bootOptions)},
   });
 </script>
 `;
 }
 
 const sandboxHtml = buildSandboxHtml();
-const proxySandboxHtml = buildProxySandboxHtml();
+/** Single-origin proxies boot the container in the Studio page itself with these options. */
+const prefixBootOptions = JSON.stringify(
+  buildBootOptions({ assetBaseURL: '/__prototype_runtime/', serviceWorker: 'existing' }),
+);
 
 const runtimeServer = http.createServer(async (req, res) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -249,9 +199,9 @@ const runtimeServer = http.createServer(async (req, res) => {
       return;
     }
 
-    if (pathname === '/proxy-sandbox.html') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(proxySandboxHtml);
+    if (pathname === '/boot-options.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(prefixBootOptions);
       return;
     }
 

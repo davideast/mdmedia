@@ -127,27 +127,37 @@ describe('Checkpoint 4 :3100 header isolation and :3102/:3103 sandbox runtime ho
       expect(html).toContain("import { installSandboxHost } from '/runtime.js';");
       expect(html).toContain('http://localhost:3100');
       expect(html).toContain('http://127.0.0.1:3100');
-      expect(html).not.toContain("asyncContext: 'experimental'");
-      expect(html).toContain("assetBaseURL: '/'");
-      expect(html).toContain("serviceWorker: 'register'");
-      expect(html).toContain('maxProcesses: 16');
+      expect(html).not.toContain('asyncContext');
+      expect(html).toContain('"assetBaseURL":"/"');
+      expect(html).toContain('"serviceWorker":"register"');
+      expect(html).toContain('"maxProcesses":16');
       expect(html).toContain('268435456');
-      expect(html).toContain('maxInodes: 20000');
-      expect(html).toContain('maxOpenDescriptors: 1024');
+      expect(html).toContain('"maxInodes":20000');
+      expect(html).toContain('"maxOpenDescriptors":1024');
       for (const host of ['127.0.0.1', 'localhost', '[::1]', '169.254.169.254']) {
         expect(html).toContain(host);
       }
       expect(html).toContain(`http://{container}-{port}.localhost:${previewPort}`);
     });
 
-    it('serves single-origin /proxy-sandbox.html for reverse-proxy environments', async () => {
-      const html = await (
-        await fetch(`http://127.0.0.1:${runtimePort}/__prototype_runtime/proxy-sandbox.html`)
-      ).text();
-      expect(html).toContain('installSandboxHost');
-      expect(html).toContain("assetBaseURL: '/__prototype_runtime/'");
-      expect(html).toContain("serviceWorker: 'existing'");
-      expect(html).not.toContain("asyncContext: 'experimental'");
+    it('serves the same boot limits as JSON for single-origin reverse proxies', async () => {
+      const response = await fetch(
+        `http://127.0.0.1:${runtimePort}/__prototype_runtime/boot-options.json`,
+      );
+      expect(response.headers.get('content-type')).toBe('application/json; charset=utf-8');
+      const bootOptions = await response.json();
+      expect(bootOptions).toMatchObject({
+        assetBaseURL: '/__prototype_runtime/',
+        serviceWorker: 'existing',
+        httpAgentMode: 'fetch',
+        httpBlockedHosts: ['127.0.0.1', 'localhost', '[::1]', '169.254.169.254'],
+        resources: {
+          child: { maxProcesses: 16 },
+          filesystem: { maxTotalBytes: 268435456, maxInodes: 20000, maxOpenDescriptors: 1024 },
+        },
+      });
+      expect(bootOptions).not.toHaveProperty('preview');
+      expect(bootOptions).not.toHaveProperty('asyncContext');
 
       const swRes = await fetch(`http://127.0.0.1:${runtimePort}/__prototype_runtime_sw.js`);
       expect(swRes.status).toBe(200);
@@ -240,7 +250,7 @@ describe('Checkpoint 4 :3100 header isolation and :3102/:3103 sandbox runtime ho
         ),
       ).toEqual({
         mode: 'prefix',
-        hostUrl: 'https://studio-preview.example.com/__prototype_runtime/proxy-sandbox.html',
+        hostUrl: 'https://studio-preview.example.com/__prototype_runtime/boot-options.json',
         previewOriginTemplate: null,
       });
       expect(
@@ -253,7 +263,7 @@ describe('Checkpoint 4 :3100 header isolation and :3102/:3103 sandbox runtime ho
         ),
       ).toEqual({
         mode: 'prefix',
-        hostUrl: 'https://studio-preview.example.com/__prototype_runtime/proxy-sandbox.html',
+        hostUrl: 'https://studio-preview.example.com/__prototype_runtime/boot-options.json',
         previewOriginTemplate: null,
       });
 
@@ -447,6 +457,8 @@ describe('Checkpoint 4 :3100 header isolation and :3102/:3103 sandbox runtime ho
         connectTimeoutMs: 15_000,
         rpcTimeoutMs: 60_000,
       });
+      // The runtime host owns the preview origin; @inbrowser/node rejects a client-supplied one.
+      expect(bootCalls[0]!.options).not.toHaveProperty('bootOptions');
 
       await client.mount({ '/workspace/server.mjs': 'console.log("hi");\n' });
       await client.writeFile('/workspace/src/app-config.mjs', 'export const TITLE = "Test";\n');

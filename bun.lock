@@ -11,9 +11,9 @@
       },
       "devDependencies": {
         "@inbrowser/agent": "0.5.0",
-        "@inbrowser/driver": "0.5.0",
+        "@inbrowser/driver": "0.6.1",
         "@inbrowser/model": "0.5.0",
-        "@inbrowser/node": "0.6.0",
+        "@inbrowser/node": "0.12.0",
         "@inbrowser/sandbox": "0.5.0",
         "@opentui/core": "^0.5.11",
         "@opentui/react": "^0.5.11",
@@ -221,7 +221,7 @@
 
     "@inbrowser/agent": ["@inbrowser/agent@0.5.0", "", { "dependencies": { "@inbrowser/model": "^0.5.0", "@inbrowser/sandbox": "^0.5.0" }, "peerDependencies": { "@modelcontextprotocol/sdk": "^1.0.0", "@opentui/core": "^0.1.0", "@opentui/react": "^0.1.0", "react": "^19.0.0" }, "optionalPeers": ["@modelcontextprotocol/sdk", "@opentui/core", "@opentui/react", "react"], "bin": { "agent": "bin/agent.ts" } }, "sha512-pO25uyMh8HExEYSKq34pB4vK6FEGaWmbeX3lUlL38bmyW/PjAoyIVmZ5Wsuz+fpJft2pFDjhvBjz8SvdnZvgEg=="],
 
-    "@inbrowser/driver": ["@inbrowser/driver@0.5.0", "", { "peerDependencies": { "@inbrowser/agent": ">=0.4.0", "@inbrowser/node": ">=0.4.0", "@inbrowser/sandbox": ">=0.4.0", "puppeteer-core": "^24.0.0" }, "optionalPeers": ["@inbrowser/agent", "@inbrowser/node", "@inbrowser/sandbox", "puppeteer-core"] }, "sha512-ddX+ZnVrDsc2ysn7begOPVezWTXd+eNSn75lti8RGbATn5g+vBB/8Wf98ZzJLe9WDG9bqM0BeRb2PZs8EDqtOA=="],
+    "@inbrowser/driver": ["@inbrowser/driver@0.6.1", "", { "peerDependencies": { "@inbrowser/agent": ">=0.4.0", "@inbrowser/node": ">=0.8.0", "@inbrowser/sandbox": ">=0.4.0", "puppeteer-core": "^24.0.0" }, "optionalPeers": ["@inbrowser/agent", "@inbrowser/node", "@inbrowser/sandbox", "puppeteer-core"] }, "sha512-ffQ95uJCm0wK31MZpXRdLr4634Vk9oQzclea2bjEsxsnVYrP/MT3hbj0NdxVsMjJz8t8Afj/YIqaLh9Os3QdcA=="],
 
     "@inbrowser/model": ["@inbrowser/model@0.5.0", "", { "peerDependencies": { "@anthropic-ai/claude-agent-sdk": "^0.3.0", "@huggingface/transformers": "^3.0.0 || ^4.0.0" }, "optionalPeers": ["@anthropic-ai/claude-agent-sdk", "@huggingface/transformers"] }, "sha512-yLa+TzYc8RPqYbp1xDnsfMjA8PA0ECVdfTwbW20N152pnUe1yPa9P2IM5OlbQobSfWZSHOcwVb2+7N8/MOBwmA=="],
 
