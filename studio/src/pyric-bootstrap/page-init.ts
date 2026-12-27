@@ -27,9 +27,11 @@
  *   { hosted: boolean, projectKey: string | null, bridgeUrl: string | null,
  *     persistenceUnhealthy?: boolean }
  *
- * Next supplies the local project identity through next.config.ts. The
- * postinstall Pyric bridge patch preserves the bridge port for the hosted
- * WebSocket, which Next dev cannot proxy through its HTTP rewrites.
+ * The stamp says only that a Node host serves this page. Pyric then reads the
+ * project key and bridge URL from `/__pyric/init.json` before it opens the
+ * WebSocket. That order matters: the request teaches Pyric which port Studio
+ * runs on, and a browser on another device gets its own opaque project key.
+ * The meta tag makes Pyric retry the request while the host is unreachable.
  */
 
 declare global {
@@ -41,14 +43,16 @@ declare global {
   var __PYRIC_AI_ENGINE__: { kind: string; apiKey?: string } | undefined;
 }
 
-const projectKey = process.env.NEXT_PUBLIC_PYRIC_PROJECT_KEY;
-
-if (typeof document !== "undefined" && projectKey && globalThis.__PYRIC_WORKER_INIT__ === undefined) {
-  globalThis.__PYRIC_WORKER_INIT__ = {
-    hosted: true,
-    projectKey,
-    bridgeUrl: process.env.NEXT_PUBLIC_PYRIC_BRIDGE_URL ?? null,
-  };
+if (
+  typeof document !== "undefined" &&
+  process.env.NEXT_PUBLIC_PYRIC_HOSTED === "1" &&
+  globalThis.__PYRIC_WORKER_INIT__ === undefined
+) {
+  globalThis.__PYRIC_WORKER_INIT__ = { hosted: true, projectKey: null, bridgeUrl: null };
+  const declaration = document.createElement("meta");
+  declaration.name = "pyric-sandbox-host";
+  declaration.content = "node";
+  document.head.append(declaration);
 }
 
 /**

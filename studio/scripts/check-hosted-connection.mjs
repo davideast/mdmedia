@@ -15,9 +15,17 @@ const { toPageOriginWsUrl } = await import(new URL('dist/serve/entries/bridge-ur
 /** Exercise Pyric's browser transport, including its five-second attach deadline. */
 export async function checkHostedConnection(pageUrl = `http://localhost:${process.env.PORT || '3000'}`) {
   const page = new URL(pageUrl);
+  // Remote pages need the token Pyric prints at startup; a browser gets it by pairing.
+  const token = process.env.PYRIC_SESSION_TOKEN;
+  const headers = token ? { 'x-pyric-session-token': token } : {};
   const response = await fetch(new URL('/__pyric/init.json', page), {
     cache: 'no-store', signal: AbortSignal.timeout(5_000),
+    // Pyric learns Studio's port from the page's own requests, as it does from a browser.
+    headers: { ...headers, 'sec-fetch-site': 'same-origin' },
   });
+  if (response.status === 401) {
+    throw new Error(`Pyric needs this client to pair. Open ${new URL('/__pyric/unlock', page)} in a browser, or set PYRIC_SESSION_TOKEN to the token in the Studio log.`);
+  }
   if (!response.ok) throw new Error(`Pyric initialization returned HTTP ${response.status}.`);
   const configuration = await response.json();
   if (configuration.hosted !== true || typeof configuration.projectKey !== 'string' ||
@@ -30,7 +38,7 @@ export async function checkHostedConnection(pageUrl = `http://localhost:${proces
   // Node's native WebSocket cannot send the browser Origin header. Use Pyric's
   // ws dependency so the actual bridge Host/Origin guard is exercised too.
   globalThis.WebSocket = class extends NativeWebSocket {
-    constructor(endpoint) { super(endpoint, { origin: page.origin }); }
+    constructor(endpoint) { super(endpoint, { origin: page.origin, headers }); }
   };
   let client;
   const began = performance.now();

@@ -46,7 +46,7 @@ npm run studio:bg
 
 Open `http://localhost:3001` locally or
 `https://<device>.<tailnet>.ts.net:3443` from a tailnet device. The background
-runner reads `.env.local` and passes the allowed hostname to Pyric. Local
+runner reads `.env.local` and passes the allowed hostname and page port to Pyric. Local
 WebSockets use port 3474; remote browsers use HTTPS WebSockets on port 3444.
 Run `npm run studio:status`, `npm run studio:logs`, or `npm run studio:stop`
 from the root; restart with `npm --prefix studio run dev:restart`. Background
@@ -54,8 +54,23 @@ processes last for the current WSL session; Tailscale's proxy configuration
 persists. To remove these proxies, run the Windows Tailscale executable with
 `serve --https=3443 off` and `serve --https=3444 off`.
 
+#### Pair a phone or another computer
+
+Each browser on another device pairs once every time Studio starts. An unpaired one opens
+Pyric's unlock page by itself and asks for the token in the Studio log:
+
+```bash
+grep -h unlock studio/.dev.log | tail -1                          # npm run studio:bg
+journalctl --user -u mdmedia-studio.service | grep unlock | tail -1   # systemd service
+grep -h unlock ~/Library/Logs/mdmedia-studio*.log | tail -1       # Mac launch agent
+```
+
+Paste the token, or open the printed `/__pyric/unlock#code=…` path on the Studio address to
+skip typing it. Browsers on the Studio machine itself never pair.
+
 Check the backend with
-`npm --prefix studio run check:hosted-connection -- http://localhost:3001`.
+`npm --prefix studio run check:hosted-connection -- http://localhost:3001`. For a remote
+address, set `PYRIC_SESSION_TOKEN` to the same token.
 If WSL cannot resolve or reach its own Windows tailnet address, run the HTTPS
 check with Windows Node, which uses Windows tailnet DNS:
 

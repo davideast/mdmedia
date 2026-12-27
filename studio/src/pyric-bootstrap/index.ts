@@ -9,6 +9,7 @@
  * "Missing Pyric page initialization" crash.
  */
 import "./page-init";
+import "./unlock-redirect";
 
 /**
  * `pyric-sdk-init` is aliased in next.config.ts to

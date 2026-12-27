@@ -3,7 +3,7 @@
 How local development works in this app, what is broken upstream, and what was
 worked around to get it running.
 
-- Pyric version: **`@pyric/cli` `exp` (`0.1.0-alpha.34`)** (conformance-tested against Firebase 12.19.0)
+- Pyric version: **`@pyric/cli` `exp` (`0.1.0-alpha.47`)** (conformance-tested against Firebase 12.19.0)
 - Installed from **npm (`exp` dist-tag)**: `@pyric/cli`, `pyric`, `pyric-admin`, `create-pyric`
 - App: Next.js 16.3.5, App Router, Turbopack, npm
 
@@ -409,7 +409,11 @@ Everything Pyric-specific lives in files nobody else owns:
 ### 4.1 Page-init stamp — fixes "Missing Pyric page initialization"
 
 `src/pyric-bootstrap/page-init.ts` sets `globalThis.__PYRIC_WORKER_INIT__` to a
-hosted payload with the current studio path and the bridge on port 3473.
+hosted payload with no project key or bridge URL, and adds Pyric's
+`pyric-sandbox-host` meta tag. Pyric then reads both from `/__pyric/init.json`
+before it opens the WebSocket. Since alpha.47 that order matters: the request is how
+Pyric learns which port Studio runs on, and a browser on another device is given an
+opaque project key instead of the path.
 
 Two things are load-bearing:
 
@@ -466,10 +470,24 @@ empty module) so the specifier stays resolvable and production ships no Pyric co
 
 [`scripts/patch-pyric-bridge-port.js`](scripts/patch-pyric-bridge-port.js) runs at `postinstall` and patches:
 1. `bridge-url.js` to preserve the bridge port `3473` under Next.js port `3000` and support `NEXT_PUBLIC_PYRIC_BRIDGE_PORT` on remote dev origins.
-2. `cli/serve.js` to pass `--allowed-host` and `boundHost` to the hosted namespace routes, so Tailscale and proxied dev requests with an Origin header reach `/__pyric/diagnostics`.
-3. `serve/worker/protocol/storage.js` to raise `MAX_STORAGE_OP_BYTES` from 8 MiB to **512 MiB**.
-4. `bridge/protocol.js` to raise `MAX_BRIDGE_FRAME_BYTES` and `MAX_QUEUED_OPERATION_BYTES` from 12/24 MiB to **768 MiB**.
-5. `serve/server.js` to accept proxied dev-port origins whose hostname passes `isAllowedHost`.
+2. `serve/worker/protocol/storage.js` to raise `MAX_STORAGE_OP_BYTES` from 8 MiB to **512 MiB**.
+3. `bridge/protocol.js` to raise `MAX_BRIDGE_FRAME_BYTES` and `MAX_QUEUED_OPERATION_BYTES` from 12/24 MiB to **768 MiB**.
+4. `@inbrowser/node`'s `runtime.js` so Next's bundlers don't resolve its own directory as an asset.
+5. `serve/bridge-mount.js` to compress the WebSocket, which shrinks large history replays about 5x over a proxy.
+
+The two patches that let Tailscale requests through Pyric's host and origin checks are gone.
+Pyric supports that itself since alpha.47; see §4.5.
+
+### 4.5 Browsers on other devices
+
+`scripts/pyric-proxy-args.mjs` turns `MDMEDIA_ALLOWED_DEV_ORIGINS` and
+`MDMEDIA_PUBLIC_ORIGIN` into Pyric's `--proxy` flag, for every launcher. It names each host
+twice, alone and with the page's public port, because Pyric otherwise accepts only pages
+served from its own port.
+
+Pyric makes each remote browser pair once per server start, with a token it prints in the
+log. `src/pyric-bootstrap/unlock-redirect.ts` sends an unpaired browser to
+`/__pyric/unlock`, which returns it to the page it was on. Local pages never pair.
 
 ---
 

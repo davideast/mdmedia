@@ -1,7 +1,9 @@
 import type { PreviewCapableContainer } from '@inbrowser/driver';
 import {
+  BrowserContainer,
   SandboxContainer,
   type BootOptions,
+  type ContainerProcess,
   type SandboxConnectOptions,
   type SandboxProcess,
   type TerminalDimensions,
@@ -56,8 +58,8 @@ function isLocalLoopbackHost(hostname: string): boolean {
  * - On local loopback (`localhost`, `127.0.0.1`, `*.localhost`), uses the cross-origin
  *   sandbox runtime host (`http://sandbox.localhost:3102/sandbox.html`) and per-origin
  *   preview server (`http://{container}-{port}.localhost:3103`).
- * - On single-origin remote reverse proxies, uses `/__prototype_runtime/proxy-sandbox.html`
- *   and `@inbrowser/node`'s prefix preview (`/__preview__/<container>/<port>/`) so neither
+ * - On single-origin remote reverse proxies, boots in the page with the limits from
+ *   `/__prototype_runtime/boot-options.json` and `@inbrowser/node`'s prefix preview (`/__preview__/<container>/<port>/`) so neither
  *   Mixed Content nor wildcard subdomain DNS is required.
  */
 export function resolveRuntimeTopology(
@@ -92,7 +94,7 @@ export function resolveRuntimeTopology(
     if (isRemotePage && isLocalLoopbackHost(targetHostname)) {
       return {
         mode: 'prefix',
-        hostUrl: `${currentLocation!.origin}/__prototype_runtime/proxy-sandbox.html`,
+        hostUrl: `${currentLocation!.origin}/__prototype_runtime/boot-options.json`,
         previewOriginTemplate: null,
       };
     }
@@ -136,7 +138,7 @@ export function resolveRuntimeTopology(
 
   return {
     mode: 'prefix',
-    hostUrl: `${currentLocation.origin}/__prototype_runtime/proxy-sandbox.html`,
+    hostUrl: `${currentLocation.origin}/__prototype_runtime/boot-options.json`,
     previewOriginTemplate: null,
   };
 }
@@ -204,7 +206,6 @@ async function ensurePrefixServiceWorker(): Promise<void> {
   if (!existingWorker || existingWorker.scriptURL !== targetUrl) {
     registration = await navigator.serviceWorker.register(targetUrl, {
       scope: '/',
-      type: 'module',
       updateViaCache: 'none',
     });
   }
@@ -279,7 +280,41 @@ export interface RuntimeMessageTransport {
 export type SandboxBootFactory = (
   iframeOrUrl: string | URL | HTMLIFrameElement,
   options?: SandboxConnectOptions,
-) => Promise<SandboxContainer>;
+) => Promise<PrototypeContainer>;
+
+/** Origin mode runs in the cross-origin sandbox frame; prefix mode runs in the page itself. */
+type PrototypeContainer = SandboxContainer | BrowserContainer;
+type PrototypeProcess = SandboxProcess | ContainerProcess;
+
+async function closeContainer(container: PrototypeContainer): Promise<void> {
+  await ('dispose' in container ? container.dispose() : container.teardown());
+}
+
+/**
+ * Boots the container in this page for same-origin prefix previews.
+ *
+ * `@inbrowser/node` serves `SandboxContainer` previews only on their own origins, which a
+ * single-origin reverse proxy cannot provide. The runtime server owns the boot limits
+ * (egress blocklist, process and filesystem caps), so they are read from it, never defaulted.
+ */
+export async function bootPrefixContainer(
+  hostUrl: string | URL,
+  options: SandboxConnectOptions = {},
+): Promise<BrowserContainer> {
+  const optionsUrl = new URL('boot-options.json', hostUrl);
+  const response = await fetch(optionsUrl, {
+    cache: 'no-store',
+    signal: AbortSignal.timeout(options.connectTimeoutMs ?? 15_000),
+  });
+  if (!response.ok) {
+    throw new PrototypeRuntimeRpcError(
+      'EHOSTLOAD',
+      `Prototype runtime boot options returned HTTP ${response.status}.`,
+    );
+  }
+  const hostOptions = (await response.json()) as BootOptions;
+  return BrowserContainer.boot({ ...options.bootOptions, ...hostOptions });
+}
 
 export interface SandboxRuntimeClientOptions {
   hostUrl?: string;
@@ -389,8 +424,8 @@ export class PrototypeRuntimeClient {
   private readonly fsListeners = new Set<(event: PrototypeFsChangePayload) => void>();
   private readonly unsubscribeTransport: () => void;
   private readonly sandboxDriver: SandboxRuntimeDriver | null;
-  private sandbox: SandboxContainer | null = null;
-  private readonly activeProcesses = new Map<number, SandboxProcess>();
+  private sandbox: PrototypeContainer | null = null;
+  private readonly activeProcesses = new Map<number, PrototypeProcess>();
   private readonly activeWatchers = new Map<string, () => Promise<void>>();
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
@@ -481,7 +516,11 @@ export class PrototypeRuntimeClient {
         rpcTimeoutMs,
         allowSameOrigin: sameOriginAsPage,
         ...(options.bootOptions ? { bootOptions: options.bootOptions } : {}),
-        bootSandbox: options.bootSandbox ?? ((url, connectOpts) => SandboxContainer.boot(url, connectOpts)),
+        bootSandbox:
+          options.bootSandbox ??
+          (previewMode === 'prefix' && sameOriginAsPage
+            ? (_url, connectOpts) => bootPrefixContainer(hostUrl, connectOpts)
+            : (url, connectOpts) => SandboxContainer.boot(url, connectOpts)),
       },
     });
   }
@@ -531,7 +570,7 @@ export class PrototypeRuntimeClient {
     };
   }
 
-  private requireSandbox(): SandboxContainer {
+  private requireSandbox(): PrototypeContainer {
     if (this.disposed) {
       throw new PrototypeRuntimeRpcError('EPIPE', 'Prototype runtime client is disposed.');
     }
@@ -618,7 +657,7 @@ export class PrototypeRuntimeClient {
     const current = this.sandbox;
     this.sandbox = null;
     if (current) {
-      await current.dispose().catch(() => undefined);
+      await closeContainer(current).catch(() => undefined);
     }
   }
 
@@ -718,25 +757,16 @@ export class PrototypeRuntimeClient {
       if (this.sandboxDriver.allowSameOrigin && mode === 'prefix' && typeof window !== 'undefined') {
         await ensurePrefixServiceWorker();
       }
-      const bootOptions: BootOptions = {
-        ...(this.sandboxDriver.bootOptions ?? {}),
-        ...(mode === 'origin' && previewOriginTemplate
-          ? {
-              preview: {
-                origin: previewOriginTemplate,
-                embedderPolicy: 'require-corp',
-              },
-            }
-          : {}),
-      };
+      // The runtime host sets the preview origin; @inbrowser/node rejects one sent from here.
+      const bootOptions = this.sandboxDriver.bootOptions;
       const connectOptions: SandboxConnectOptions = {
         connectTimeoutMs: this.sandboxDriver.connectTimeoutMs,
         rpcTimeoutMs: this.sandboxDriver.rpcTimeoutMs,
         ...(this.sandboxDriver.allowSameOrigin ? { allowSameOrigin: true } : {}),
-        ...(Object.keys(bootOptions).length > 0 ? { bootOptions } : {}),
+        ...(bootOptions ? { bootOptions } : {}),
       };
 
-      let bootedSandbox: SandboxContainer;
+      let bootedSandbox: PrototypeContainer;
       try {
         bootedSandbox = await this.sandboxDriver.bootSandbox(
           this.sandboxDriver.hostUrl,
@@ -746,7 +776,7 @@ export class PrototypeRuntimeClient {
         throw toRuntimeRpcError(error);
       }
       if (this.disposed) {
-        await bootedSandbox.dispose().catch(() => undefined);
+        await closeContainer(bootedSandbox).catch(() => undefined);
         throw new PrototypeRuntimeRpcError('EPIPE', 'Prototype runtime client is disposed.');
       }
       this.sandbox = bootedSandbox;
@@ -809,7 +839,8 @@ export class PrototypeRuntimeClient {
     if (this.sandboxDriver) {
       const sb = this.requireSandbox();
       try {
-        return await sb.fs.readFile(normalizePosixPath(path), 'utf8');
+        const content = await sb.fs.readFile(normalizePosixPath(path), 'utf8');
+        return typeof content === 'string' ? content : new TextDecoder().decode(content);
       } catch (error) {
         throw toRuntimeRpcError(error);
       }
@@ -1091,7 +1122,7 @@ export class PrototypeRuntimeClient {
     const cleanEnv = sanitizeGuestEnv(options.env);
     if (this.sandboxDriver) {
       const sb = this.requireSandbox();
-      let proc: SandboxProcess;
+      let proc: PrototypeProcess;
       try {
         proc = await sb.spawn(command, args, {
           cwd: options.cwd ?? '/workspace',

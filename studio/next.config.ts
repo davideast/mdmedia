@@ -184,16 +184,13 @@ export default async function buildConfig(
   const sandboxUrl = (process.env.PYRIC_SANDBOX ?? "remote:http://127.0.0.1:3473")
     .replace(/^remote:/, "")
     .replace(/\/$/, "");
-  const bridgeUrl = new URL("/__pyric/sandbox", sandboxUrl);
-  bridgeUrl.protocol = bridgeUrl.protocol === "https:" ? "wss:" : "ws:";
 
   const rawConfig = withPyric({
     ...nextConfig,
     env: {
       ...nextConfig.env,
       NEXT_PUBLIC_PYRIC_BRIDGE_PORT: process.env.NEXT_PUBLIC_PYRIC_BRIDGE_PORT ?? '',
-      NEXT_PUBLIC_PYRIC_PROJECT_KEY: process.env.PYRIC_PROJECT_KEY ?? __dirname,
-      NEXT_PUBLIC_PYRIC_BRIDGE_URL: process.env.NEXT_PUBLIC_PYRIC_BRIDGE_URL || bridgeUrl.toString(),
+      NEXT_PUBLIC_PYRIC_HOSTED: '1',
       ...(process.env.NEXT_PUBLIC_PROTOTYPE_RUNTIME_URL
         ? {
             NEXT_PUBLIC_PROTOTYPE_RUNTIME_URL: process.env.NEXT_PUBLIC_PROTOTYPE_RUNTIME_URL,
@@ -229,7 +226,7 @@ export default async function buildConfig(
   const config = typeof rawConfig === "function" ? await rawConfig(phase, defaults) : rawConfig;
 
   /**
-   * `@pyric/cli` 0.1.0-alpha.34+ aliases `firebase/auth` to the package
+   * `@pyric/cli` aliases `firebase/auth` to the package
    * specifier `@pyric/cli/next/internal/auth` (which imports `./init.js` for
    * the sign-in helper and runtime chip). Aliasing `pyric-sdk-init` to that
    * exact package specifier ensures Turbopack and Webpack share one module
